@@ -25,6 +25,70 @@ defmodule RaftEx.TestSupport.WalFault do
     :ok
   end
 
+  @doc "Flip every byte in `[offset, offset + length)`."
+  def flip_range(path, offset, length)
+      when is_binary(path) and is_integer(offset) and offset >= 0 and is_integer(length) and
+             length >= 0 do
+    {:ok, bin} = File.read(path)
+    apply_range(bin, offset, length, fn b -> Bitwise.bxor(b, 0xFF) end, path)
+  end
+
+  @doc "Zero every byte in `[offset, offset + length)`."
+  def zero_range(path, offset, length)
+      when is_binary(path) and is_integer(offset) and offset >= 0 and is_integer(length) and
+             length >= 0 do
+    {:ok, bin} = File.read(path)
+    apply_range(bin, offset, length, fn _ -> 0 end, path)
+  end
+
+  @doc """
+  Set the byte at exactly `offset` to `byte`.
+
+  Raises `ArgumentError` when `offset` is at or beyond end-of-file, so a
+  test that targets a header/payload offset fails loudly instead of
+  silently corrupting a different byte (unlike `corrupt_byte/2`, which wraps).
+  """
+  def set_byte!(path, offset, byte)
+      when is_binary(path) and is_integer(offset) and offset >= 0 and byte in 0..255 do
+    {:ok, bin} = File.read(path)
+
+    if offset >= byte_size(bin) do
+      raise ArgumentError, "offset #{offset} beyond EOF (size #{byte_size(bin)}) for #{path}"
+    end
+
+    before = binary_part(bin, 0, offset)
+    after_byte = binary_part(bin, offset + 1, byte_size(bin) - offset - 1)
+    File.write!(path, <<before::binary, byte, after_byte::binary>>)
+    :ok
+  end
+
+  @doc "Flip the byte at `percent`% of the file (0 flips first byte, 99 flips near last)."
+  def corrupt_at_percent(path, percent)
+      when is_binary(path) and is_integer(percent) and percent in 0..99 do
+    {:ok, bin} = File.read(path)
+    offset = min(byte_size(bin) - 1, div(byte_size(bin) * percent, 100))
+    corrupt_byte(path, offset)
+  end
+
+  @doc "Truncate the file to `percent`% of its current size."
+  def truncate_at_percent(path, percent)
+      when is_binary(path) and is_integer(percent) and percent in 0..100 do
+    {:ok, bin} = File.read(path)
+    truncate_file(path, div(byte_size(bin) * percent, 100))
+  end
+
+  defp apply_range(bin, offset, length, fun, path) do
+    size = byte_size(bin)
+    start = min(offset, size)
+    take = min(length, size - start)
+    before = binary_part(bin, 0, start)
+    segment = binary_part(bin, start, take)
+    rest = binary_part(bin, start + take, size - start - take)
+    flipped = for <<byte <- segment>>, into: <<>>, do: <<fun.(byte)>>
+    File.write!(path, <<before::binary, flipped::binary, rest::binary>>)
+    :ok
+  end
+
   @doc "Append non-WAL bytes after the last valid record."
   def append_garbage(path, garbage \\ "GARBAGE") do
     File.write!(path, garbage, [:append])

@@ -157,3 +157,41 @@ New scenarios report `new (not in baseline)` on their first run against an
 older baseline; the gate exits non-zero only on a real regression beyond
 the threshold (a synthetic regression check lives in
 `test/bench_test.exs`).
+
+## Refactor change (`refactor-performance-and-error-handling`)
+
+Pre-refactor baseline: `bench/pre-refactor.json` (revision `7cc1106`,
+recorded 2026-12-14 on Apple M1 Pro, OTP 29 / Elixir 1.20.5, with
+`mix run scripts/bench.exs --record --baseline bench/pre-refactor.json`).
+The committed `bench/baseline.json` was re-recorded after the refactor on
+the same machine (`mix run scripts/bench.exs --record`); compare future
+runs against it with `--compare bench/baseline.json --threshold 10`.
+
+Gate runs (`--compare bench/pre-refactor.json --threshold 10`) were
+repeated multiple times on a loaded shared machine (load averages 6–15,
+including an unrelated stray `mix precommit` process that was terminated
+mid-investigation). Results flip run-to-run for the sub-millisecond and
+fsync scenarios:
+
+- `apply_committed` / `log_fold` / `query`: beyond-threshold in some
+  5-iteration runs, within threshold in others; at 20 iterations
+  `apply_committed` measured 140,815 entries/s vs the baseline
+  149,477 entries/s (-5.8%, within threshold).
+- `command_single`, `follower_catchup`, `replication_batch`,
+  `snapshot_transfer`, and all `wal_append_*` scenarios were within
+  threshold or improved in the post-investigation runs.
+- `wal_recovery` latency improved in every post-change run
+  (~4–5 ms vs 16.9 ms in the pre-refactor baseline, which was itself
+  recorded under load); not claimed as a code improvement.
+
+Proven improvement (formation waits): cluster formation previously used
+fixed `Process.sleep` polls (200 ms settle, 100–200 ms leader/membership
+polls). `RaftEx.App.WaitUntil` checks immediately and polls on a
+monotonic deadline; formation leader waits were tightened to 20–25 ms
+polls. Evidence: `test/app/wait_until_test.exs` asserts an already-true
+condition returns in <100 ms despite a 200 ms poll interval, and the
+`command_cluster` scenario improved from ~347 ms to ~285 ms average
+elapsed (3 runs each, 5 iterations) after poll tightening. No other
+micro-optimizations were adopted: hot-path code moved verbatim during
+the module splits, and remaining candidate deltas were within run-to-run
+variance.

@@ -69,6 +69,18 @@ defmodule RaftEx.Infra.Persistence.SharedWal do
   file. Existing shared file is backed up to `shared.wal.bak`.
   """
   def migrate(dir) do
+    # A missing directory has nothing to migrate; succeed as a no-op
+    # instead of raising File.Error from the shared-file write.
+    case File.ls(dir) do
+      {:error, _} ->
+        :ok
+
+      {:ok, entries} ->
+        do_migrate(dir, entries)
+    end
+  end
+
+  defp do_migrate(dir, entries) do
     shared_path = Path.join(dir, @file_name)
     backup = shared_path <> ".bak"
 
@@ -76,17 +88,10 @@ defmodule RaftEx.Infra.Persistence.SharedWal do
       File.cp!(shared_path, backup)
     end
 
-    # Discover uids.
     uids =
-      case File.ls(dir) do
-        {:ok, entries} ->
-          entries
-          |> Enum.filter(fn e -> File.dir?(Path.join(dir, e)) end)
-          |> Enum.map(&String.to_atom/1)
-
-        _ ->
-          []
-      end
+      entries
+      |> Enum.filter(fn e -> File.dir?(Path.join(dir, e)) end)
+      |> Enum.map(&String.to_atom/1)
 
     merged =
       Enum.reduce(uids, %{}, fn uid, acc ->

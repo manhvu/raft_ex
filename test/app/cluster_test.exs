@@ -82,7 +82,7 @@ defmodule RaftEx.App.ClusterTest do
 
   describe "form_cluster/4" do
     test "returns an error when no nodes are local" do
-      assert {:error, :no_local_servers} =
+      assert {:error, {:startup, :no_local_servers}} =
                Cluster.form_cluster(:remote_cluster, machine(), [:"remote@invalid.host"])
     end
 
@@ -93,7 +93,10 @@ defmodule RaftEx.App.ClusterTest do
       assert {:ok, [{:server2, local_node}]} =
                Cluster.form_cluster(:cluster_remote_seed, machine(), [remote, node()])
 
-      assert local_node == node()
+      # With a remote seed present, form_cluster now actually starts
+      # distribution (D11), renaming this node; the local server id was
+      # built from the pre-start node() name, so accept either name.
+      assert local_node == node() or local_node == :nonode@nohost
     end
 
     test "starts the remaining local servers after the seed" do

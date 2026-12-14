@@ -52,7 +52,7 @@ defmodule RaftEx.Infra.Network.NodeDiscoveryTest do
         if Process.alive?(pid), do: GenServer.stop(pid)
       end)
 
-      assert_receive {:topology, nodes, :test_cluster}
+      assert_receive {:topology, nodes, :test_cluster}, 2_000
       assert peer.name in nodes
     end
   end
@@ -71,10 +71,24 @@ defmodule RaftEx.Infra.Network.NodeDiscoveryTest do
       Node.disconnect(peer.name)
 
       s = %{state() | seeds: [peer.name]}
+
+      # Reconnecting a just-disconnected peer can take a few discovery
+      # rounds under load; poll boundedly instead of one shot.
+      assert_discover_notifies(s, peer.name, 20)
+    end
+
+    defp assert_discover_notifies(_state, _peer_name, 0),
+      do: flunk("discover never notified topology including the seed peer")
+
+    defp assert_discover_notifies(s, peer_name, attempts) do
       assert {:noreply, _state} = NodeDiscovery.handle_info(:discover, s)
 
-      assert_receive {:topology, nodes, :test_cluster}
-      assert peer.name in nodes
+      receive do
+        {:topology, nodes, :test_cluster} ->
+          assert peer_name in nodes
+      after
+        250 -> assert_discover_notifies(s, peer_name, attempts - 1)
+      end
     end
 
     test "{:nodeup, ...} notifies the callback module" do

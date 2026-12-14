@@ -123,7 +123,9 @@ defmodule RaftEx.Infra.Network.TransportTest do
 
     assert :ok = Transport.send_rpc({:some_name, peer.name}, :rpc)
 
-    assert {:ok, _reply} = Transport.call({:missing_name, peer.name}, :call, 2_000)
+    # A call to a missing process on the peer surfaces as {:error, _}
+    # (the {:badrpc, _} value from :rpc.call/5 is unwrapped, defect D2).
+    assert {:error, _reason} = Transport.call({:missing_name, peer.name}, :call, 2_000)
     assert :ok = Transport.cast({:some_name, peer.name}, :cast)
   end
 

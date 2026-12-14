@@ -9,6 +9,15 @@ defmodule RaftEx do
   - [State Machines](guides/state-machine.md)
   - [Persistence](guides/persistence.md)
   - [Membership](guides/membership.md)
+
+  ## Errors
+
+  Functional failures return `{:error, {stage, cause}}` where `stage` is
+  one of `Error.stages/0` (for example `:startup`,
+  `:command_append`, `:wal_append`, `:membership`, `:rpc`,
+  `:transport_call`). See `docs/error-inventory.md` for the registry and
+  the old-reason mapping. This shape replaced ad-hoc bare-atom reasons.
+
   - [Consistent Queries](guides/consistent-queries.md)
   - [Leadership Transfer](guides/leadership-transfer.md)
   - [Observability](guides/observability.md)
@@ -18,6 +27,7 @@ defmodule RaftEx do
 
   alias RaftEx.App.ServerRuntime
   alias RaftEx.Domain.Utils
+  alias RaftEx.Error
   alias RaftEx.Infra.Network.NodeDiscovery
   alias RaftEx.Infra.Observability.Counters
   alias RaftEx.Infra.Persistence.LogSegmentWriter
@@ -52,12 +62,12 @@ defmodule RaftEx do
 
         case RaftEx.App.System.start_default() do
           {:ok, _} -> :ok
-          {:error, _} = err -> err
-          other -> other
+          {:error, _} = err -> Error.wrap(:startup, err)
+          other -> {:error, {:startup, other}}
         end
 
       {:error, reason} ->
-        {:error, reason}
+        {:error, {:startup, reason}}
     end
   end
 
@@ -106,7 +116,7 @@ defmodule RaftEx do
         :ok
 
       [{uid, grouped} | _] ->
-        {:error, {:uid_collision, uid, Enum.map(grouped, & &1.id)}}
+        {:error, {:startup, {:uid_collision, uid, Enum.map(grouped, & &1.id)}}}
     end
   end
 
@@ -136,7 +146,7 @@ defmodule RaftEx do
           "raft_ex: failed to form cluster #{inspect(cluster_name)}. No servers started."
         )
 
-        {:error, :cluster_not_formed}
+        {:error, {:startup, :cluster_not_formed}}
 
       {:ok, started, not_started} ->
         started_ids = Enum.map(started, & &1.id)
@@ -159,13 +169,13 @@ defmodule RaftEx do
             )
 
             Enum.each(started_ids, &force_delete_server(system, &1))
-            {:error, :cluster_not_formed}
+            {:error, {:startup, :cluster_not_formed}}
         end
 
       {:error, {:partition_parallel_timeout, started, _}} ->
         started_ids = Enum.map(started, & &1.id)
         Enum.each(started_ids, &force_delete_server(system, &1))
-        {:error, :cluster_not_formed}
+        {:error, {:startup, :cluster_not_formed}}
     end
   end
 
@@ -195,8 +205,8 @@ defmodule RaftEx do
 
     case ServerRuntime.command(server_ids, cmd, timeout) do
       {:ok, _, leader} -> {:ok, leader}
-      {:timeout, _} -> {:error, :timeout}
-      err -> err
+      {:timeout, _} -> {:error, {:command_append, :timeout}}
+      err -> staged(:command_append, err)
     end
   end
 
@@ -209,11 +219,11 @@ defmodule RaftEx do
       case ServerSupSupervisor.start_server(system, config) do
         {:ok, _} -> :ok
         {:ok, _, _} -> :ok
-        {:error, _} = err -> err
-        err -> {:error, err}
+        {:error, _} = err -> Error.wrap(:startup, err)
+        err -> {:error, {:startup, err}}
       end
     else
-      {:error, :invalid_uid}
+      {:error, {:startup, :invalid_uid}}
     end
   end
 
@@ -241,8 +251,8 @@ defmodule RaftEx do
     case ServerSupSupervisor.restart_server(system, server_id, %{}) do
       {:ok, _} -> :ok
       {:ok, _, _} -> :ok
-      {:error, _} = err -> err
-      err -> {:error, err}
+      {:error, _} = err -> Error.wrap(:startup, err)
+      err -> {:error, {:startup, err}}
     end
   end
 
@@ -268,34 +278,46 @@ defmodule RaftEx do
   end
 
   def add_member(server_loc, server_id, membership, timeout) do
-    ServerRuntime.command(
-      server_loc,
-      {:"$ra_join", {server_id, membership}, :after_log_append},
-      timeout
+    staged(
+      :membership,
+      ServerRuntime.command(
+        server_loc,
+        {:"$ra_join", {server_id, membership}, :after_log_append},
+        timeout
+      )
     )
   end
 
   def promote_member(server_loc, server_id, timeout \\ @default_timeout) do
-    ServerRuntime.command(
-      server_loc,
-      {:"$ra_promote", server_id, :after_log_append},
-      timeout
+    staged(
+      :membership,
+      ServerRuntime.command(
+        server_loc,
+        {:"$ra_promote", server_id, :after_log_append},
+        timeout
+      )
     )
   end
 
   def demote_member(server_loc, server_id, timeout \\ @default_timeout) do
-    ServerRuntime.command(
-      server_loc,
-      {:"$ra_demote", server_id, :after_log_append},
-      timeout
+    staged(
+      :membership,
+      ServerRuntime.command(
+        server_loc,
+        {:"$ra_demote", server_id, :after_log_append},
+        timeout
+      )
     )
   end
 
   def remove_member(server_ref, server_id, timeout \\ @default_timeout) do
-    ServerRuntime.command(
-      server_ref,
-      {:"$ra_leave", server_id, :after_log_append},
-      timeout
+    staged(
+      :membership,
+      ServerRuntime.command(
+        server_ref,
+        {:"$ra_leave", server_id, :after_log_append},
+        timeout
+      )
     )
   end
 
@@ -307,8 +329,8 @@ defmodule RaftEx do
         Logger.error("Failed to leave: request to #{inspect(who)} timed out")
         :timeout
 
-      {:error, :noproc} = err ->
-        err
+      {:error, _} = err ->
+        staged(:membership, err)
 
       {:ok, _, _} ->
         Logger.info("RaftEx node #{inspect(server_id)} left cluster. Terminating.")
@@ -325,7 +347,7 @@ defmodule RaftEx do
         :timeout
 
       {:error, _} = err ->
-        err
+        staged(:membership, err)
 
       {:ok, _, _} ->
         Logger.info("RaftEx node #{inspect(server_id)} left cluster.")
@@ -338,7 +360,7 @@ defmodule RaftEx do
   end
 
   def transfer_leadership(server_id, target, timeout \\ @default_timeout) do
-    ServerRuntime.transfer_leadership(server_id, target, timeout)
+    staged(:rpc, ServerRuntime.transfer_leadership(server_id, target, timeout))
   end
 
   # ---- commands ----------------------------------------------------
@@ -359,7 +381,7 @@ defmodule RaftEx do
         _ -> :await_consensus
       end
 
-    ServerRuntime.command(server_id, usr(command, reply_mode), timeout)
+    staged(:command_append, ServerRuntime.command(server_id, usr(command, reply_mode), timeout))
   end
 
   def pipeline_command(server_id, command, correlation \\ :no_correlation, priority \\ :low)
@@ -381,52 +403,52 @@ defmodule RaftEx do
 
   def local_query(server_id, query_fun, timeout)
       when is_integer(timeout) or timeout == :infinity do
-    ServerRuntime.query(server_id, query_fun, :local, %{}, timeout)
+    staged(:rpc, ServerRuntime.query(server_id, query_fun, :local, %{}, timeout))
   end
 
   def local_query(server_id, query_fun, opts) when is_map(opts) do
     timeout = Map.get(opts, :timeout, @default_timeout)
     opts1 = Map.delete(opts, :timeout)
-    ServerRuntime.query(server_id, query_fun, :local, opts1, timeout)
+    staged(:rpc, ServerRuntime.query(server_id, query_fun, :local, opts1, timeout))
   end
 
   def leader_query(server_id, query_mfa, timeout_or_opts \\ @default_timeout)
 
   def leader_query(server_id, query_mfa, timeout)
       when is_integer(timeout) or timeout == :infinity do
-    ServerRuntime.query(server_id, query_mfa, :leader, %{}, timeout)
+    staged(:rpc, ServerRuntime.query(server_id, query_mfa, :leader, %{}, timeout))
   end
 
   def leader_query(server_id, query_mfa, opts) when is_map(opts) do
     timeout = Map.get(opts, :timeout, @default_timeout)
     opts1 = Map.delete(opts, :timeout)
-    ServerRuntime.query(server_id, query_mfa, :leader, opts1, timeout)
+    staged(:rpc, ServerRuntime.query(server_id, query_mfa, :leader, opts1, timeout))
   end
 
   def consistent_query(server_id, query_mfa, timeout \\ @default_timeout) do
-    ServerRuntime.query(server_id, query_mfa, :consistent, %{}, timeout)
+    staged(:rpc, ServerRuntime.query(server_id, query_mfa, :consistent, %{}, timeout))
   end
 
   def consistent_aux(server_id, aux_cmd, timeout \\ @default_timeout) do
-    ServerRuntime.query(server_id, aux_cmd, :consistent_aux, %{}, timeout)
+    staged(:rpc, ServerRuntime.query(server_id, aux_cmd, :consistent_aux, %{}, timeout))
   end
 
   # ---- cluster info ------------------------------------------------
 
   def members(server_id, timeout \\ @default_timeout) do
-    ServerRuntime.state_query(server_id, :members, timeout)
+    staged(:rpc, ServerRuntime.state_query(server_id, :members, timeout))
   end
 
   def members_info(server_id, timeout \\ @default_timeout) do
-    ServerRuntime.state_query(server_id, :members_info, timeout)
+    staged(:rpc, ServerRuntime.state_query(server_id, :members_info, timeout))
   end
 
   def initial_members(server_id, timeout \\ @default_timeout) do
-    ServerRuntime.state_query(server_id, :initial_members, timeout)
+    staged(:rpc, ServerRuntime.state_query(server_id, :initial_members, timeout))
   end
 
   def member_overview(server_id, timeout \\ @default_timeout) do
-    ServerRuntime.local_state_query(server_id, :overview, timeout)
+    staged(:rpc, ServerRuntime.local_state_query(server_id, :overview, timeout))
   end
 
   def key_metrics(server_id, timeout \\ @default_timeout)
@@ -546,7 +568,7 @@ defmodule RaftEx do
   end
 
   def ping(server_id, timeout \\ @default_timeout) do
-    ServerRuntime.ping(server_id, timeout)
+    staged(:transport_call, ServerRuntime.ping(server_id, timeout))
   end
 
   # ---- uid ---------------------------------------------------------
@@ -603,27 +625,35 @@ defmodule RaftEx do
 
   # ---- internal ----------------------------------------------------
 
+  # Stage a top-level error tuple at the facade boundary. Already-staged
+  # errors (e.g. :wal_append from the log layer) keep their inner stage.
+  defp staged(stage, {:error, _} = err), do: Error.wrap(stage, err)
+  defp staged(_stage, other), do: other
+
   defp usr(data, mode), do: {:"$usr", data, mode}
 
   defp trigger_election_if_ok(server_id) do
     if trigger_election(server_id) == :ok, do: server_id
   end
 
-  defp wait_for_leader(server_id, timeout) when timeout <= 0 do
-    case members(server_id, 1_000) do
-      {:ok, _, leader} -> {:ok, leader}
-      _ -> {:error, :no_leader}
-    end
-  end
-
   defp wait_for_leader(server_id, timeout) do
-    case members(server_id, min(2_000, timeout)) do
-      {:ok, _, leader} ->
+    result =
+      RaftEx.App.WaitUntil.wait_until(max(timeout, 0), 20, fn ->
+        case members(server_id, min(2_000, max(timeout, 1))) do
+          {:ok, _, leader} when not is_nil(leader) -> {:ok, leader}
+          _ -> {:retry, :no_leader_yet}
+        end
+      end)
+
+    case result do
+      {:ok, leader} ->
         {:ok, leader}
 
-      _ ->
-        Process.sleep(100)
-        wait_for_leader(server_id, timeout - 100)
+      {:error, _} ->
+        case members(server_id, 1_000) do
+          {:ok, _, leader} -> {:ok, leader}
+          _ -> {:error, :no_leader}
+        end
     end
   end
 end

@@ -63,7 +63,7 @@ defmodule RaftExFacadeTest do
 
   test "form_cluster rejects nodes with no local server" do
     assert RaftEx.form_cluster(:facade_cluster, machine(), [:"remote@invalid.host"]) ==
-             {:error, :no_local_servers}
+             {:error, {:startup, :no_local_servers}}
   end
 
   test "leaderboard delegates" do
@@ -92,10 +92,10 @@ defmodule RaftExFacadeTest do
       assert {:ok, ^ok_ref} = RaftEx.delete_cluster(ok_ref, 500)
 
       silent_ref = fake_server(mode: :silent)
-      assert {:error, :timeout} = RaftEx.delete_cluster(silent_ref, 30)
+      assert {:error, {:command_append, :timeout}} = RaftEx.delete_cluster(silent_ref, 30)
 
       error_ref = fake_server(reply: {:error, :boom})
-      assert {:error, :boom} = RaftEx.delete_cluster(error_ref, 500)
+      assert {:error, {:command_append, :boom}} = RaftEx.delete_cluster(error_ref, 500)
     end
 
     test "leave helpers handle timeouts and errors" do
@@ -104,11 +104,13 @@ defmodule RaftExFacadeTest do
       assert :timeout = RaftEx.leave_and_delete_server(:default, silent_ref, silent_ref, 30)
 
       missing = {:"facade_missing_#{System.unique_integer([:positive])}", node()}
-      assert {:error, :noproc} = RaftEx.leave_and_terminate(:default, missing, missing, 200)
+
+      assert {:error, {:membership, :noproc}} =
+               RaftEx.leave_and_terminate(:default, missing, missing, 200)
 
       error_ref = fake_server(reply: {:error, :boom})
 
-      assert {:error, :boom} =
+      assert {:error, {:membership, :boom}} =
                RaftEx.leave_and_delete_server(:default, error_ref, error_ref, 500)
     end
 
@@ -149,7 +151,7 @@ defmodule RaftExFacadeTest do
       down_node = :"facade_down_#{System.unique_integer([:positive])}@127.0.0.1"
       uid = RaftEx.new_uid("facade-down-node")
 
-      assert {:error, {:badrpc, :nodedown}} =
+      assert {:error, {:startup, {:badrpc, :nodedown}}} =
                RaftEx.start_server(:default, %{
                  id: {:down_server, down_node},
                  uid: uid,
@@ -159,13 +161,13 @@ defmodule RaftExFacadeTest do
                  machine: machine()
                })
 
-      assert {:error, :system_not_started} =
+      assert {:error, {:startup, :system_not_started}} =
                RaftEx.restart_server(
                  :"facade_missing_system_#{System.unique_integer([:positive])}",
                  {:missing, node()}
                )
 
-      assert {:error, {:badrpc, :nodedown}} =
+      assert {:error, {:startup, {:badrpc, :nodedown}}} =
                RaftEx.restart_server(:default, {:down_server, down_node})
     end
 
@@ -242,7 +244,7 @@ defmodule RaftExFacadeTest do
 
       # The restart fails (no persisted recovery config) so the default-timeout
       # clause of start_or_restart_cluster falls back to start_cluster.
-      assert {:error, :cluster_not_formed} =
+      assert {:error, {:startup, :cluster_not_formed}} =
                RaftEx.start_or_restart_cluster(:default, name, machine(), [sid])
     end
 
@@ -269,7 +271,8 @@ defmodule RaftExFacadeTest do
         machine: machine()
       }
 
-      assert {:error, :cluster_not_formed} = RaftEx.start_cluster(:default, [config], 200)
+      assert {:error, {:startup, :cluster_not_formed}} =
+               RaftEx.start_cluster(:default, [config], 200)
     end
 
     test "start_or_restart_cluster restarts stopped servers with persisted configs" do

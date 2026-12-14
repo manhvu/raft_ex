@@ -221,7 +221,9 @@ defmodule RaftEx.FacadeIntegrationTest do
           :exit, _ -> {:error, :exit}
         end
 
-      assert result == :ok or match?({:error, _}, result)
+      # Fresh hidden-node start returns the net_kernel pid; already-started
+      # returns :ok; both are success shapes of Distribution.start/1.
+      assert result == :ok or is_pid(result) or match?({:error, _}, result)
 
       result = RaftEx.leave_and_terminate(:default, sid, sid, 1_000)
       assert result == :ok or match?({:error, _}, result) or match?({:timeout, _}, result)
@@ -268,7 +270,7 @@ defmodule RaftEx.FacadeIntegrationTest do
                RaftEx.start_cluster(:default, name, machine(), server_ids, 5_000)
 
       result = RaftEx.start_or_restart_cluster(:default, name, machine(), server_ids, 5_000)
-      assert match?({:ok, _, []}, result) or result == {:error, :cluster_not_formed}
+      assert match?({:ok, _, []}, result) or result == {:error, {:startup, :cluster_not_formed}}
 
       assert match?({:ok, _}, RaftEx.delete_cluster(server_ids, 5_000)) or
                match?({:error, _}, RaftEx.delete_cluster(server_ids, 5_000))

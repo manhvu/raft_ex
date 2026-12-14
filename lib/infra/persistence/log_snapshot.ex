@@ -9,6 +9,7 @@ defmodule RaftEx.Infra.Persistence.LogSnapshot do
 
   @behaviour RaftEx.Infra.Persistence.Snapshot
 
+  alias RaftEx.Error
   alias RaftEx.Infra.Filesystem
 
   @magic "RASN"
@@ -80,7 +81,11 @@ defmodule RaftEx.Infra.Persistence.LogSnapshot do
     try do
       :file.close(fd)
     catch
-      _, _ -> :ok
+      kind, reason ->
+        # Best-effort cleanup: the temp file is removed below regardless;
+        # log/count the close failure instead of swallowing it.
+        _ = Error.report(:snapshot_install, {kind, reason})
+        :ok
     end
 
     File.rm(temp)
@@ -216,16 +221,19 @@ defmodule RaftEx.Infra.Persistence.LogSnapshot do
 
     case :prim_file.read_file(file) do
       {:ok, <<@magic, @version::8-unsigned, crc::32-integer, data::binary>>} ->
-        validate(crc, data)
+        case validate(crc, data) do
+          {:ok, _, _} = ok -> ok
+          err -> Error.wrap(:snapshot_read, err)
+        end
 
       {:ok, <<@magic, version::8-unsigned, _::binary>>} ->
-        {:error, {:invalid_version, version}}
+        {:error, {:snapshot_read, {:invalid_version, version}}}
 
       {:ok, _} ->
-        {:error, :invalid_format}
+        {:error, {:snapshot_read, :invalid_format}}
 
       err ->
-        err
+        Error.wrap(:snapshot_read, err)
     end
   end
 
@@ -248,11 +256,11 @@ defmodule RaftEx.Infra.Persistence.LogSnapshot do
 
         case result do
           {:ok, meta, _crc} -> {:ok, meta}
-          err -> err
+          err -> Error.wrap(:snapshot_read, err)
         end
 
       err ->
-        err
+        Error.wrap(:snapshot_read, err)
     end
   end
 
@@ -300,10 +308,10 @@ defmodule RaftEx.Infra.Persistence.LogSnapshot do
           :ok
 
         {:error, reason} ->
-          {:error, reason}
+          {:error, {:snapshot_install, reason}}
       end
     catch
-      _, reason -> {:error, reason}
+      _, reason -> {:error, {:snapshot_install, reason}}
     end
   end
 

@@ -52,10 +52,10 @@ defmodule Mix.Tasks.RaftEx.Cluster do
         Mix.shell().info("  Servers:")
 
         for s <- servers do
-          Mix.shell().info("    #{inspect(s.server)}")
-          Mix.shell().info("      State:      #{s.state}")
-          Mix.shell().info("      Membership: #{s.membership}")
-          Mix.shell().info("      Cluster:    #{inspect(s.cluster)}")
+          Mix.shell().info("    #{inspect(Map.get(s, :server))}")
+          Mix.shell().info("      State:      #{Map.get(s, :state)}")
+          Mix.shell().info("      Membership: #{Map.get(s, :membership)}")
+          Mix.shell().info("      Cluster:    #{inspect(Map.get(s, :cluster))}")
           Mix.shell().info("")
         end
 
@@ -110,8 +110,19 @@ defmodule Mix.Tasks.RaftEx.Cluster do
 
   defp ensure_started do
     case Application.ensure_all_started(:raft_ex) do
-      {:ok, _} -> :ok
-      {:error, _} -> {:ok, _} = Application.ensure_all_started(:raft_ex)
+      {:ok, _} ->
+        :ok
+
+      {:error, _} ->
+        case Application.ensure_all_started(:raft_ex) do
+          {:ok, _} ->
+            :ok
+
+          {:error, reason} ->
+            message = "Failed to start the :raft_ex application: #{inspect(reason)}"
+            Mix.shell().error(message)
+            raise Mix.Error, message: message
+        end
     end
   end
 

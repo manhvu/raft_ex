@@ -64,7 +64,7 @@ defmodule RaftEx.App.ClusterSetupTest do
 
       on_exit(fn -> RaftEx.App.System.stop_default() end)
 
-      assert {:error, :no_local_servers} =
+      assert {:error, {:startup, :no_local_servers}} =
                ClusterSetup.setup(cluster_name, machine(), [
                  %{node: remote, data_dir: "/tmp/raft_ex_unused"}
                ])

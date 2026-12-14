@@ -24,10 +24,10 @@ defmodule RaftEx.Infra.Persistence.LogSegmentWriter do
 
   use GenServer
   require Logger
+  alias RaftEx.Infra.Persistence.LogSegmentWriter.Serialization
 
   # "RASG" - Raft Segment
   @magic_bytes <<0x52, 0x41, 0x53, 0x47>>
-  @version 1
   @header_size 28
   #  @footer_size 8
 
@@ -402,7 +402,14 @@ defmodule RaftEx.Infra.Persistence.LogSegmentWriter do
       end
 
     path = Path.join(segment_dir(state.data_dir), segment_filename(first_index, first_index))
-    header = build_header(first_index, first_index, 0)
+
+    header =
+      Serialization.build_header(
+        first_index,
+        first_index,
+        0
+      )
+
     File.write!(path, header)
 
     segment = %{
@@ -423,7 +430,8 @@ defmodule RaftEx.Infra.Persistence.LogSegmentWriter do
          %{path: path, range: {first, last}, entry_count: count, index: index} = segment
        )
        when is_tuple(index) do
-    header = build_header(first, last, count)
+    header =
+      Serialization.build_header(first, last, count)
 
     {:ok, fd} = File.open(path, [:read, :write])
     :file.pwrite(fd, 0, header)
@@ -440,7 +448,11 @@ defmodule RaftEx.Infra.Persistence.LogSegmentWriter do
            segment,
          entries
        ) do
-    binaries = Enum.map(entries, &serialize_entry/1)
+    binaries =
+      Enum.map(
+        entries,
+        &Serialization.serialize_entry/1
+      )
 
     {new_index, _} =
       Enum.reduce(Enum.zip(entries, binaries), {idx, size}, fn {{entry_index, _, _}, bin},
@@ -545,7 +557,7 @@ defmodule RaftEx.Infra.Persistence.LogSegmentWriter do
   defp read_from_segment_full(segment, from_index, to_index) do
     case File.read(segment.path) do
       {:ok, data} ->
-        case parse_entries(data) do
+        case Serialization.parse_entries(data) do
           {:ok, parsed} ->
             entries =
               Enum.filter(parsed, fn {idx, _, _} -> idx >= from_index and idx <= to_index end)
@@ -594,7 +606,7 @@ defmodule RaftEx.Infra.Persistence.LogSegmentWriter do
             Enum.reduce(wanted, {[], []}, fn {idx, offset, length}, {es, ms} ->
               case :file.pread(fd, offset, length) do
                 {:ok, bin} ->
-                  case decode_entry(bin) do
+                  case Serialization.decode_entry(bin) do
                     {:ok, entry} -> {[entry | es], ms}
                     :error -> {es, [idx | ms]}
                   end
@@ -642,7 +654,7 @@ defmodule RaftEx.Infra.Persistence.LogSegmentWriter do
   defp read_single_entry_bytes(segment, index, offset, length) do
     case read_bytes(segment.path, offset, length) do
       {:ok, bin} ->
-        case decode_entry(bin) do
+        case Serialization.decode_entry(bin) do
           {:ok, entry} -> {:ok, entry}
           :error -> fallback_read_single(segment, index)
         end
@@ -655,7 +667,7 @@ defmodule RaftEx.Infra.Persistence.LogSegmentWriter do
   defp fallback_read_single(segment, index) do
     case File.read(segment.path) do
       {:ok, data} ->
-        case parse_entries(data) do
+        case Serialization.parse_entries(data) do
           {:ok, entries} ->
             entries
             |> Enum.find(fn {idx, _, _} -> idx == index end)
@@ -685,68 +697,6 @@ defmodule RaftEx.Infra.Persistence.LogSegmentWriter do
     end
   end
 
-  defp decode_entry(<<index::64, term::64, cmd_size::32, cmd_data::binary-size(cmd_size)>>) do
-    case safe_command(cmd_data) do
-      {:ok, command} -> {:ok, {index, term, command}}
-      :error -> :error
-    end
-  end
-
-  defp decode_entry(_), do: :error
-
-  defp safe_command(cmd_data) do
-    try do
-      {:ok, :erlang.binary_to_term(cmd_data, [:safe])}
-    rescue
-      _ -> :error
-    catch
-      _, _ -> :error
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Serialization
-  # ---------------------------------------------------------------------------
-
-  defp build_header(first_index, last_index, entry_count) do
-    <<@magic_bytes::binary, @version::32, first_index::64, last_index::64, entry_count::32>>
-  end
-
-  defp serialize_entry({index, term, command}) do
-    cmd_data = :erlang.term_to_binary(command)
-    cmd_size = byte_size(cmd_data)
-
-    <<index::64, term::64, cmd_size::32, cmd_data::binary>>
-  end
-
-  defp parse_header(
-         <<@magic_bytes::binary, @version::32, first::64, last::64, count::32, _rest::binary>>
-       ) do
-    %{first: first, last: last, count: count}
-  end
-
-  defp parse_header(_), do: nil
-
-  defp parse_entries(
-         <<@magic_bytes::binary, _version::32, _first::64, _last::64, _count::32, rest::binary>>
-       ) do
-    {:ok, parse_entries_list(rest, [])}
-  end
-
-  defp parse_entries(_), do: {:error, :corrupt_header}
-
-  defp parse_entries_list(
-         <<index::64, term::64, cmd_size::32, cmd_data::binary-size(cmd_size), rest::binary>>,
-         acc
-       ) do
-    case safe_command(cmd_data) do
-      {:ok, command} -> parse_entries_list(rest, [{index, term, command} | acc])
-      :error -> Enum.reverse(acc)
-    end
-  end
-
-  defp parse_entries_list(_, acc), do: Enum.reverse(acc)
-
   # ---------------------------------------------------------------------------
   # Recovery
   # ---------------------------------------------------------------------------
@@ -761,7 +711,8 @@ defmodule RaftEx.Infra.Persistence.LogSegmentWriter do
 
         with {:ok, header_data} <- header_result,
              {:ok, size} <- size_result,
-             %{first: first, last: last, count: count} <- parse_header(header_data) do
+             %{first: first, last: last, count: count} <-
+               Serialization.parse_header(header_data) do
           case load_segment_index(path, count, first, last) do
             {:ok, {range, count, index}} ->
               %{
@@ -842,7 +793,7 @@ defmodule RaftEx.Infra.Persistence.LogSegmentWriter do
          index_acc,
          off
        ) do
-    case safe_command(cmd_data) do
+    case Serialization.safe_command(cmd_data) do
       {:ok, command} ->
         len = 8 + 8 + 4 + cmd_size
 
@@ -956,7 +907,15 @@ defmodule RaftEx.Infra.Persistence.LogSegmentWriter do
           end
 
         path = Path.join(segment_dir(data_dir), segment_filename(first_index, first_index))
-        File.write!(path, build_header(first_index, first_index, 0))
+
+        File.write!(
+          path,
+          Serialization.build_header(
+            first_index,
+            first_index,
+            0
+          )
+        )
 
         %{
           id: System.unique_integer([:positive]),

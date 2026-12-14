@@ -36,7 +36,7 @@ defmodule RaftEx.Integration.CommandBatchTest do
   test "8.5 concurrent commands all succeed with correct per-caller replies" do
     dir = Path.join(System.tmp_dir!(), "batch85_#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
-    on_exit(fn -> File.rm_rf!(dir) end)
+    on_exit(fn -> File.rm_rf(dir) end)
     boot(dir)
 
     name = :"batch85_#{System.unique_integer([:positive])}"
@@ -62,7 +62,7 @@ defmodule RaftEx.Integration.CommandBatchTest do
   test "8.3 ordering is preserved across a burst" do
     dir = Path.join(System.tmp_dir!(), "batch83_#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
-    on_exit(fn -> File.rm_rf!(dir) end)
+    on_exit(fn -> File.rm_rf(dir) end)
     boot(dir)
 
     name = :"batch83_#{System.unique_integer([:positive])}"

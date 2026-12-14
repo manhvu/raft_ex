@@ -363,8 +363,8 @@ defmodule RaftEx.Domain.Server.SnapshotHardeningTest do
     <<magic::binary-size(4), version, _crc::32, rest::binary>> = File.read!(path)
     File.write!(path, [magic, <<version>>, <<0::32>>, rest])
 
-    assert {:error, :checksum_error} = LogSnapshot.recover(dir)
-    assert {:error, :checksum_error} = LogSnapshot.validate(dir)
+    assert {:error, {:snapshot_read, :checksum_error}} = LogSnapshot.recover(dir)
+    assert {:error, {:snapshot_read, :checksum_error}} = LogSnapshot.validate(dir)
   end
 
   defp framed(meta) do

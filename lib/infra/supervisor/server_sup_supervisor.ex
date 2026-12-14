@@ -72,23 +72,23 @@ defmodule RaftEx.Infra.Supervisor.ServerSupSupervisor do
 
         if match?({:ok, _}, result) or match?({:ok, _, _}, result) do
           Counters.new(config.id, Counters.counter_fields())
-
-          # Persist the server configuration atomically so a restarted
-          # node can recover this server (task 6.1). A write failure is
-          # logged but does not fail startup: the in-memory server is
-          # authoritative until the next successful persist.
-          data_dir = Env.server_data_dir(system, uid)
-
-          case Log.write_config_to_dir(data_dir, Map.put(config, :uid, uid)) do
-            :ok ->
-              :ok
-
-            {:error, reason} ->
-              Logger.warning("Failed to persist server config: #{inspect(reason)}")
-          end
+          persist_server_config(system, uid, config)
         end
 
         result
+    end
+  end
+
+  # Persist the server configuration atomically so a restarted node can
+  # recover this server. A write failure is logged but does not fail
+  # startup: the in-memory server is authoritative until the next
+  # successful persist.
+  defp persist_server_config(system, uid, config) do
+    data_dir = Env.server_data_dir(system, uid)
+
+    case Log.write_config_to_dir(data_dir, Map.put(config, :uid, uid)) do
+      :ok -> :ok
+      {:error, reason} -> Logger.warning("Failed to persist server config: #{inspect(reason)}")
     end
   end
 
@@ -191,6 +191,8 @@ defmodule RaftEx.Infra.Supervisor.ServerSupSupervisor do
             _ -> nil
           end
         catch
+          # Best-effort probe: a child supervisor exiting during lookup
+          # simply means no match.
           :exit, _ -> nil
         end
 

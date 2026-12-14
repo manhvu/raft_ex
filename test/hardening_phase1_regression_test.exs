@@ -133,7 +133,9 @@ defmodule RaftEx.HardeningPhase1RegressionTest do
   end
 
   test "reply_from and pipeline notifications are routed by the runtime" do
-    source = File.read!(Path.join([File.cwd!(), "lib", "app", "server_runtime.ex"]))
+    source =
+      File.read!(Path.join([File.cwd!(), "lib", "app", "server_runtime.ex"])) <>
+        File.read!(Path.join([File.cwd!(), "lib", "app", "server_runtime", "effects.ex"]))
 
     assert source =~ "{:reply, from, {:wrap_reply, reply}, replier}",
            "ServerRuntime must handle 4-tuple {:reply, from, reply, replier} effects"

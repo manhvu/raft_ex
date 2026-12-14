@@ -238,7 +238,9 @@ defmodule RaftEx.Domain.Machine do
   # ---------------------------------------------------------------------------
 
   # Call `fun`, returning `default` if `UndefinedFunctionError` is raised.
-  # `default` may itself be a zero-arity function for lazy evaluation.
+  # This is the documented optional-callback path: an absent machine
+  # callback is by design, not a failure. `default` may itself be a
+  # zero-arity function for lazy evaluation.
   defp call_optional(fun, default) do
     fun.()
   rescue

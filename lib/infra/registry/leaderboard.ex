@@ -55,6 +55,7 @@ defmodule RaftEx.Leaderboard do
         :ets.insert(@table, {cluster, nil, members, DateTime.utc_now()})
       end)
     rescue
+      # Best-effort: the table may not exist yet during early startup.
       ArgumentError -> :ok
     end
 
@@ -132,6 +133,7 @@ defmodule RaftEx.Leaderboard do
       [] -> nil
     end
   rescue
+    # Best-effort read before table init: nil means "no record".
     ArgumentError -> nil
   end
 end

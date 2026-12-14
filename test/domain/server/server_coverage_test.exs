@@ -769,7 +769,7 @@ defmodule RaftEx.Domain.ServerCoverageTest do
       cmd = {:"$usr", %{from: self()}, :command, :noreply}
 
       assert {:leader, _s, effects} = Server.handle_leader({:command, cmd}, state(log: l))
-      assert Enum.any?(effects, &match?({:reply, _, {:error, :wal_full}}, &1))
+      assert Enum.any?(effects, &match?({:reply, _, {:error, {:wal_append, :wal_full}}}, &1))
     end
 
     test "a WAL exception triggers the wal_down condition" do
@@ -781,7 +781,7 @@ defmodule RaftEx.Domain.ServerCoverageTest do
       assert {:await_condition, new_state, effects} =
                Server.handle_leader({:command, cmd}, state(log: l))
 
-      assert Enum.any?(effects, &match?({:reply, _, {:error, :wal_down}}, &1))
+      assert Enum.any?(effects, &match?({:reply, _, {:error, {:wal_append, _}}}, &1))
       condition = new_state.condition
       assert condition.transition_to == :leader
 
@@ -798,7 +798,7 @@ defmodule RaftEx.Domain.ServerCoverageTest do
       assert {:leader, _s, effects} =
                Server.handle_leader({:command, cmd}, state(permitted: true, log: l))
 
-      assert Enum.any?(effects, &match?({:reply, _, {:error, :wal_full}}, &1))
+      assert Enum.any?(effects, &match?({:reply, _, {:error, {:wal_append, :wal_full}}}, &1))
     end
 
     test "a WAL exception on a cluster change triggers wal_down" do
@@ -810,7 +810,7 @@ defmodule RaftEx.Domain.ServerCoverageTest do
       assert {:await_condition, _new_state, effects} =
                Server.handle_leader({:command, cmd}, state(permitted: true, log: l))
 
-      assert Enum.any?(effects, &match?({:reply, _, {:error, :wal_down}}, &1))
+      assert Enum.any?(effects, &match?({:reply, _, {:error, {:wal_append, _}}}, &1))
     end
   end
 

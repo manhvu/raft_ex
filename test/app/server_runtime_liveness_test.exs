@@ -116,7 +116,7 @@ defmodule RaftEx.App.ServerRuntimeLivenessTest do
       s = %{base | server_state: Map.put(base.server_state, :condition, cond_map)}
       from = {self(), make_ref()}
 
-      assert {:keep_state, _s, [{:reply, ^from, {:error, :wal_down}}]} =
+      assert {:keep_state, _s, [{:reply, ^from, {:error, {:wal_append, :wal_down}}}]} =
                ServerRuntime.await_condition({:call, from}, :anything, s)
     end
   end

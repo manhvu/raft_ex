@@ -6,6 +6,7 @@ defmodule RaftEx.App.Recovery do
   use GenServer
   require Logger
 
+  alias RaftEx.Error
   alias RaftEx.Infra.Registry.Directory
 
   def start_link(system) when is_atom(system) do
@@ -41,7 +42,7 @@ defmodule RaftEx.App.Recovery do
     Enum.each(regd, fn {n, _uid} ->
       case RaftEx.restart_server(system, {n, node()}) do
         :ok -> :ok
-        err -> Logger.warning("#{__MODULE__}: restart_server failed with #{inspect(err)}")
+        err -> _ = Error.report(:recovery, err)
       end
     end)
   end

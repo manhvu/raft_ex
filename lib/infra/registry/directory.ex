@@ -166,17 +166,16 @@ defmodule RaftEx.Infra.Registry.Directory do
 
   def overview(system) when is_atom(system) do
     %{directory: tbl} = get_names(system)
-    dir = :ets.tab2list(tbl)
+    dir = safe_tab2list(tbl)
 
     rows =
-      :ets.tab2list(:ra_state)
+      safe_tab2list(:ra_state)
       |> Enum.map(fn {k, s, v} -> {k, {s, v}} end)
       |> Map.new()
 
     snaps =
-      :ets.tab2list(:ra_log_snapshot_state)
-      |> Enum.reduce(%{}, fn t, acc ->
-        Map.put(acc, elem(t, 0), Tuple.delete_at(t, 0))
+      Map.new(safe_tab2list(:ra_log_snapshot_state), fn t ->
+        {elem(t, 0), Tuple.delete_at(t, 0)}
       end)
 
     Enum.reduce(dir, %{}, fn {uid, pid, parent, server_name, cluster_name}, acc ->
@@ -195,6 +194,14 @@ defmodule RaftEx.Infra.Registry.Directory do
   end
 
   # ---- private -------------------------------------------------------
+
+  # Tables may not exist yet (or any more) while the application/system is
+  # starting or stopping; overview is a status path and must not raise.
+  defp safe_tab2list(tbl) do
+    :ets.tab2list(tbl)
+  rescue
+    ArgumentError -> []
+  end
 
   defp get_tbl(%{directory: tbl}), do: tbl
 

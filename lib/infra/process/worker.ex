@@ -1,11 +1,12 @@
 defmodule RaftEx.Infra.Process.Worker do
+  alias RaftEx.Error
+
   @moduledoc """
   A simple GenServer worker that executes queued functions or MFAs and reports
   errors back through a callback.
   """
 
   use GenServer
-  require Logger
 
   def start_link(%{id: _id} = config) do
     GenServer.start_link(__MODULE__, config, hibernate_after: 30_000)
@@ -31,7 +32,7 @@ defmodule RaftEx.Infra.Process.Worker do
       end
     rescue
       e ->
-        Logger.warning("#{state.log_id}: worker error #{inspect(e)}")
+        _ = Error.report(:internal, e)
         err_fun.({:error, e})
     end
 

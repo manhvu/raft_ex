@@ -620,7 +620,7 @@ defmodule RaftEx.Domain.Server.Election do
             {:error, _} = err -> err
           end
 
-        {:error, {:noproc, _}} = noproc ->
+        {:error, {:meta_store, {:noproc, _}}} = noproc ->
           # Unit-test compatibility: some tests use a raw ETS table instead of
           # a LogMeta GenServer. Allow a direct ETS write in that case only.
           case persist_vote_ets_fallback(meta, uid, term, voted_for) do
@@ -636,6 +636,8 @@ defmodule RaftEx.Domain.Server.Election do
     end
   end
 
+  # Best-effort probe for test fixtures using a raw ETS table: a missing
+  # table is the expected :no_fallback signal, not a failure to log.
   defp persist_vote_ets_fallback(meta, uid, term, voted_for) do
     try do
       case :ets.info(meta) do

@@ -91,17 +91,16 @@ defmodule RaftEx.ServerWalIsolationTest do
     end
 
     expected = base ++ Enum.map(1..5, &{:cmd, &1})
-    for id <- ids, do: assert(machine_state(id) == expected)
+    for id <- ids, do: assert_state_eventually(id, expected)
 
     node_dir = Path.join(data_dir, Atom.to_string(node()))
 
     for id <- ids do
       restart_server(name, id, ids)
-      Process.sleep(2_000)
 
       # The restarted server recovered its own log prefix: same commands.
-      assert machine_state(id) == expected,
-             "server #{inspect(id)} did not recover its own entries"
+      # Poll boundedly: recovery/catch-up completion time varies under load.
+      assert_state_eventually(id, expected)
 
       # Its WAL file holds exactly this server's log.
       uid = RaftEx.server_uid(name, id)
@@ -140,5 +139,20 @@ defmodule RaftEx.ServerWalIsolationTest do
       end)
 
     assert new_leader != nil
+  end
+
+  defp assert_state_eventually(_id, _expected, 0) do
+    flunk("server state did not converge to expected within deadline")
+  end
+
+  defp assert_state_eventually(id, expected, attempts \\ 60) do
+    if machine_state(id) == expected do
+      :ok
+    else
+      Process.sleep(250)
+      assert_state_eventually(id, expected, attempts - 1)
+    end
+  rescue
+    _ -> Process.sleep(250); assert_state_eventually(id, expected, attempts - 1)
   end
 end

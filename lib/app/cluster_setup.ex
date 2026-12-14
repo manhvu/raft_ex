@@ -10,6 +10,7 @@ defmodule RaftEx.App.ClusterSetup do
   require Logger
 
   alias RaftEx.App.Cluster
+  alias RaftEx.Error
   alias RaftEx.Infra.Network.Distribution
 
   @doc """
@@ -41,14 +42,22 @@ defmodule RaftEx.App.ClusterSetup do
     self_node = node()
     all_nodes = Enum.sort(nodes)
 
-    start_distribution(Keyword.get(opts, :cookie, :raft_ex))
+    case start_distribution(Keyword.get(opts, :cookie, :raft_ex)) do
+      {:error, _} = err ->
+        err
 
-    if this_config do
-      start_system(this_config.data_dir)
-    else
-      start_system("/tmp/raft_ex/#{self_node}")
+      _ ->
+        if this_config do
+          start_system(this_config.data_dir)
+        else
+          start_system("/tmp/raft_ex/#{self_node}")
+        end
+
+        form_cluster_after_start(cluster_name, machine, all_nodes, opts)
     end
+  end
 
+  defp form_cluster_after_start(cluster_name, machine, all_nodes, opts) do
     case Cluster.form_cluster(cluster_name, machine, all_nodes, opts) do
       {:ok, local_ids} ->
         all_ids = Distribution.build_server_ids(all_nodes)
@@ -64,19 +73,12 @@ defmodule RaftEx.App.ClusterSetup do
   Start distributed Erlang with the given cookie.
   """
   def start_distribution(cookie \\ :raft_ex) do
-    Distribution.set_cookie(cookie)
+    case Distribution.start(cookie: cookie) do
+      {:error, _} = err ->
+        Error.report_result(:startup, err)
 
-    case Node.start(:hidden) do
-      {:ok, pid} when is_pid(pid) ->
-        Logger.info("RaftEx.App.ClusterSetup: distribution started as #{inspect(node())}")
-        pid
-
-      {:error, :already_started} ->
-        :ok
-
-      {:error, reason} ->
-        Logger.error("RaftEx.App.ClusterSetup: distribution failed: #{inspect(reason)}")
-        {:error, reason}
+      result ->
+        result
     end
   end
 
@@ -101,7 +103,7 @@ defmodule RaftEx.App.ClusterSetup do
 
       false ->
         Logger.warning("RaftEx.App.ClusterSetup: could not connect to #{inspect(node)}")
-        {:error, :connection_failed}
+        {:error, {:startup, :connection_failed}}
     end
   end
 
@@ -128,7 +130,7 @@ defmodule RaftEx.App.ClusterSetup do
     if failed == [] do
       :ok
     else
-      {:error, {:nodes_not_ready, failed}}
+      {:error, {:startup, {:nodes_not_ready, failed}}}
     end
   end
 end

@@ -56,11 +56,13 @@ defmodule RaftEx.Infra.Network.Transport do
   @doc """
   Sends an RPC message to a server.
 
-  Never blocks the caller: remote sends use `:nosuspend`/`:noconnect` and
-  fail fast with `{:error, reason}` when the peer is unreachable, so a
-  partitioned peer can never delay replication to reachable peers. Callers
-  retry on their own schedule (tick, acknowledgement-triggered pipeline, or
-  node-up reconciliation) instead of sleeping inline.
+  Never blocks the caller: remote sends use `:nosuspend` (no
+  `:noconnect`, so a disconnected peer may auto-connect on send —
+  reconnection-on-RPC) and surface failures as `{:error, reason}` when
+  they occur, so a partitioned peer can never delay replication to
+  reachable peers. Callers retry on their own schedule (tick,
+  acknowledgement-triggered pipeline, or node-up reconciliation) instead
+  of sleeping inline.
 
   Pass `sender: server_id` in `opts` to attribute the message without a
   remote lookup on the receiving side.
@@ -163,11 +165,12 @@ defmodule RaftEx.Infra.Network.Transport do
 
   defp do_send_remote({name, node} = server_id, msg) do
     # Non-blocking: `:nosuspend` means a partitioned peer cannot stall the
-    # caller; failures surface as `{:error, reason}` for the caller to
-    # handle (rollback, suspect marking, scheduled retry) instead of
-    # sleeping inline. The outer tuple preserves pid attribution for legacy
-    # receivers; the `{:rpc, sender, ...}` envelope inside `msg` carries
-    # the server id.
+    # caller. Reconnection-on-RPC is intentional: the send may auto-connect
+    # a disconnected peer, and any failure surfaces as `{:error, reason}`
+    # for the caller to handle (rollback, suspect marking, scheduled
+    # retry) instead of sleeping inline. The outer tuple preserves pid
+    # attribution for legacy receivers; the `{:rpc, sender, ...}` envelope
+    # inside `msg` carries the server id.
     :erlang.send({name, node}, {self(), msg}, [:nosuspend])
     :ok
   catch
@@ -201,19 +204,25 @@ defmodule RaftEx.Infra.Network.Transport do
   defp do_call_remote({name, node}, msg, timeout) do
     # Single attempt, no inline sleeps: callers decide their own retry
     # schedule. A failed call returns an error immediately.
-    try do
-      reply = :rpc.call(node, :gen_statem, :call, [{name, node}, msg, timeout], timeout)
-      {:ok, reply}
-    catch
-      :exit, {:timeout, _} ->
-        {:error, :timeout}
-
-      :exit, {:noconnection, _} ->
-        {:error, :noconnection}
-
-      :exit, reason ->
-        {:error, reason}
+    # `:rpc.call/5` reports node failures as a returned `{:badrpc, reason}`
+    # value (not an exit), so unwrap it onto the same error shapes as the
+    # catch clauses below; callers must never see `{:ok, {:badrpc, _}}`.
+    case :rpc.call(node, :gen_statem, :call, [{name, node}, msg, timeout], timeout) do
+      {:badrpc, :timeout} -> {:error, :timeout}
+      {:badrpc, {:timeout, _}} -> {:error, :timeout}
+      {:badrpc, {:noconnection, _}} -> {:error, :noconnection}
+      {:badrpc, reason} -> {:error, reason}
+      reply -> {:ok, reply}
     end
+  catch
+    :exit, {:timeout, _} ->
+      {:error, :timeout}
+
+    :exit, {:noconnection, _} ->
+      {:error, :noconnection}
+
+    :exit, reason ->
+      {:error, reason}
   end
 
   defp do_cast_local(name, msg) do
@@ -241,6 +250,8 @@ defmodule RaftEx.Infra.Network.Transport do
     end
   end
 
+  # Best-effort probe: before the registry table exists there are no
+  # server processes to match, which is a normal startup state.
   defp matched_server_procs do
     :ets.match(:ra_state, {:"$1", :"$2", :"$3"})
   rescue

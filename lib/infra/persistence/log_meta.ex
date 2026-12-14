@@ -22,6 +22,7 @@ defmodule RaftEx.Infra.Persistence.LogMeta do
 
   use GenServer
   require Logger
+  alias RaftEx.Error
 
   @timeout 30_000
 
@@ -49,11 +50,12 @@ defmodule RaftEx.Infra.Persistence.LogMeta do
   @spec store_sync(atom(), binary(), :current_term | :voted_for | :last_applied, term()) ::
           :ok | {:error, term()}
   def store_sync(name, uid, key, value) do
-    try do
-      GenServer.call(name, {:store, uid, key, value}, @timeout)
-    catch
-      :exit, reason -> {:error, reason}
+    case GenServer.call(name, {:store, uid, key, value}, @timeout) do
+      :ok -> :ok
+      {:error, _} = error -> Error.report_result(:meta_store, error)
     end
+  catch
+    :exit, reason -> Error.report(:meta_store, reason)
   end
 
   @doc "Asynchronously delete all metadata for `uid`."
@@ -65,11 +67,12 @@ defmodule RaftEx.Infra.Persistence.LogMeta do
   @doc "Synchronously delete all metadata for `uid`, fsyncing DETS before returning."
   @spec delete_sync(atom(), binary()) :: :ok | {:error, term()}
   def delete_sync(name, uid) do
-    try do
-      GenServer.call(name, {:delete, uid}, @timeout)
-    catch
-      :exit, reason -> {:error, reason}
+    case GenServer.call(name, {:delete, uid}, @timeout) do
+      :ok -> :ok
+      {:error, _} = error -> Error.report_result(:meta_store, error)
     end
+  catch
+    :exit, reason -> Error.report(:meta_store, reason)
   end
 
   @doc "Fetch a single metadata field, returning `nil` if absent."
@@ -155,10 +158,7 @@ defmodule RaftEx.Infra.Persistence.LogMeta do
   def handle_info(:sync_commit, %{table: tbl} = state) do
     result =
       try do
-        case :dets.sync(tbl) do
-          :ok -> :ok
-          {:error, reason} -> {:error, reason}
-        end
+        :dets.sync(tbl)
       catch
         _, reason -> {:error, reason}
       end
@@ -200,10 +200,7 @@ defmodule RaftEx.Infra.Persistence.LogMeta do
     case write_ets_dets(tbl, uid, key, value) do
       :ok ->
         if sync do
-          case sync_dets(tbl) do
-            :ok -> :ok
-            {:error, reason} -> {:error, reason}
-          end
+          sync_dets(tbl)
         else
           :ok
         end
@@ -218,10 +215,7 @@ defmodule RaftEx.Infra.Persistence.LogMeta do
     case delete_ets_dets(tbl, uid) do
       :ok ->
         if sync do
-          case sync_dets(tbl) do
-            :ok -> :ok
-            {:error, reason} -> {:error, reason}
-          end
+          sync_dets(tbl)
         else
           :ok
         end
@@ -244,10 +238,7 @@ defmodule RaftEx.Infra.Persistence.LogMeta do
     try do
       true = :ets.insert(tbl, updated)
 
-      case :dets.insert(tbl, updated) do
-        :ok -> :ok
-        {:error, reason} -> {:error, reason}
-      end
+      :dets.insert(tbl, updated)
     rescue
       e -> {:error, e}
     catch
@@ -259,10 +250,7 @@ defmodule RaftEx.Infra.Persistence.LogMeta do
     try do
       true = :ets.delete(tbl, uid)
 
-      case :dets.delete(tbl, uid) do
-        :ok -> :ok
-        {:error, reason} -> {:error, reason}
-      end
+      :dets.delete(tbl, uid)
     rescue
       e -> {:error, e}
     catch
@@ -271,16 +259,11 @@ defmodule RaftEx.Infra.Persistence.LogMeta do
   end
 
   defp sync_dets(tbl) do
-    try do
-      case :dets.sync(tbl) do
-        :ok -> :ok
-        {:error, reason} -> {:error, reason}
-      end
-    rescue
-      e -> {:error, e}
-    catch
-      _, reason -> {:error, reason}
-    end
+    :dets.sync(tbl)
+  rescue
+    e -> {:error, e}
+  catch
+    _, reason -> {:error, reason}
   end
 
   # Resetting the term clears voted_for per Raft spec §5.1.

@@ -9,6 +9,25 @@ RaftEx is a pure-functional Raft implementation layered over OTP.
 - **App** (`lib/app/`): OTP processes — `ServerRuntime` (gen_statem), supervisors, system.
 - **Facade** (`lib/raft_ex.ex`): public API.
 
+## Domain server modules
+
+- `RaftEx.Domain.Server` — dispatch entry (`handle_leader/follower`), delegates to:
+- `RaftEx.Domain.Server.Accessors` — state accessors and membership helpers.
+- `RaftEx.Domain.Server.Queries` — `state_query/2`, `overview/1`, `machine_query/2`.
+- `RaftEx.Domain.Server.Commit` — quorum/commit advancement and `fetch_term/2`.
+- `RaftEx.Domain.Server.Apply` — committed-entry application pipeline.
+- `RaftEx.Domain.Server.RpcHandler` — facade delegating to `.AppendEntries`, `.Snapshot`, `.Heartbeat`, and `.TermAdoption`.
+- `RaftEx.Domain.Server.Election` — election and pre-vote logic.
+
+## App runtime modules
+
+- `RaftEx.App.ServerRuntime` — `:gen_statem` state-function callbacks (leader/follower/candidate/pre-vote/receive_snapshot/await_condition), delegating to:
+- `RaftEx.App.ServerRuntime.Effects` — domain effect execution.
+- `RaftEx.App.ServerRuntime.Batching` — bounded pending-command queue.
+- `RaftEx.App.ServerRuntime.SnapshotSend` — snapshot chunk sending and timers.
+- `RaftEx.App.ServerRuntime.SenderResolution` — transport envelope peeling and pid→server-id cache.
+- `RaftEx.App.Cluster` — form/join/topology orchestration, delegating waits to `RaftEx.App.Cluster.Waiting`; all polling goes through `RaftEx.App.WaitUntil` (deadline-based, monotonic clock).
+
 ## gen_statem lifecycle
 
 `RaftEx.App.ServerRuntime` is a `:gen_statem` with states `:follower`, `:candidate`, `:leader`. Transitions are driven by effects returned from the domain layer.

@@ -130,7 +130,7 @@ defmodule RaftEx.Infra.Persistence.LogTest do
 
     test "truncate removes entries from a given index" do
       state = log([{1, 2, :cmd}, {2, 2, :cmd}, {3, 2, :cmd}])
-      truncated = Log.truncate(2, state)
+      {:ok, truncated} = Log.truncate(2, state)
 
       assert Map.keys(truncated.entries) == [1]
       assert truncated.range == {1, 1}
@@ -145,10 +145,10 @@ defmodule RaftEx.Infra.Persistence.LogTest do
         log([{1, 1, :a}, {2, 2, :b}, {3, 3, :c}])
         | mem_table: table,
           cfg: %{uid: "truncate_conflict"},
-          wal_name: :"missing_wal_#{System.unique_integer([:positive])}"
+          wal_name: nil
       }
 
-      truncated = Log.truncate(2, state)
+      {:ok, truncated} = Log.truncate(2, state)
 
       assert Map.keys(truncated.entries) == [1]
       assert truncated.range == {1, 1}
@@ -163,7 +163,7 @@ defmodule RaftEx.Infra.Persistence.LogTest do
     test "truncate probes past gaps in a sparse log" do
       state = log([{1, 1, :a}, {5, 5, :e}])
 
-      truncated = Log.truncate(3, state)
+      {:ok, truncated} = Log.truncate(3, state)
 
       assert Map.keys(truncated.entries) == [1]
       assert truncated.range == {1, 1}
@@ -409,7 +409,7 @@ defmodule RaftEx.Infra.Persistence.LogTest do
           wal_name: name
       }
 
-      assert {:error, :wal_write_failed} = Log.write([{1, 1, :a}], state)
+      assert {:error, {:wal_append, :wal_write_failed}} = Log.write([{1, 1, :a}], state)
     end
 
     test "checkpoint keeps the remaining entries and ignores a missing WAL" do
@@ -441,19 +441,15 @@ defmodule RaftEx.Infra.Persistence.LogTest do
       assert {^state, []} = Log.checkpoint(1, %{}, {0, nil}, :mac, state)
     end
 
-    test "truncate ignores a missing WAL process" do
+    test "truncate reports a staged error when the WAL process is missing" do
       state = %{
         log([{1, 1, :a}, {2, 1, :b}])
         | cfg: %{uid: "truncate_missing_wal"},
           wal_name: :"missing_wal_#{System.unique_integer([:positive])}"
       }
 
-      truncated = Log.truncate(2, state)
-
-      assert Map.keys(truncated.entries) == [1]
-      assert truncated.range == {1, 1}
-      assert truncated.last_written_index_term == {1, 1}
-      assert truncated.next_index == 2
+      assert {:error, {:wal_truncate, _cause}} = Log.truncate(2, state)
+      assert Map.keys(state.entries) == [1, 2]
     end
   end
 

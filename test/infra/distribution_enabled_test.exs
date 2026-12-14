@@ -31,7 +31,9 @@ defmodule RaftEx.Infra.DistributionEnabledTest do
                match?({:error, {:already_started, _}}, ClusterSetup.start_distribution())
 
       assert ClusterSetup.connect_node(node()) == :ok
-      assert ClusterSetup.connect_node(:"unknown@127.0.0.1") == {:error, :connection_failed}
+
+      assert ClusterSetup.connect_node(:"unknown@127.0.0.1") ==
+               {:error, {:startup, :connection_failed}}
     end
 
     test "verify_nodes reports readiness" do
@@ -39,7 +41,7 @@ defmodule RaftEx.Infra.DistributionEnabledTest do
 
       this_node = node()
 
-      assert {:error, {:nodes_not_ready, results}} =
+      assert {:error, {:startup, {:nodes_not_ready, results}}} =
                ClusterSetup.verify_nodes([this_node, :"unknown@127.0.0.1"])
 
       by_node = Map.new(results, &{&1.node, &1})

@@ -48,7 +48,7 @@ defmodule RaftEx.Integration.Phase1GateTest do
   test "7.1 crash/restart preserves committed entries, votes, snapshots, membership" do
     dir = Path.join(System.tmp_dir!(), "gate71_#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
-    on_exit(fn -> File.rm_rf!(dir) end)
+    on_exit(fn -> File.rm_rf(dir) end)
     boot(dir)
 
     name = :"gate71_#{System.unique_integer([:positive])}"
@@ -80,7 +80,7 @@ defmodule RaftEx.Integration.Phase1GateTest do
   test "7.2 multi-chunk snapshot follower catches up after leader crash" do
     dir = Path.join(System.tmp_dir!(), "gate72_#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
-    on_exit(fn -> File.rm_rf!(dir) end)
+    on_exit(fn -> File.rm_rf(dir) end)
     boot(dir)
 
     name = :"gate72_#{System.unique_integer([:positive])}"
@@ -102,7 +102,7 @@ defmodule RaftEx.Integration.Phase1GateTest do
   test "7.3 duplicate and reordered RPCs do not break the majority" do
     dir = Path.join(System.tmp_dir!(), "gate73_#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
-    on_exit(fn -> File.rm_rf!(dir) end)
+    on_exit(fn -> File.rm_rf(dir) end)
     boot(dir)
 
     name = :"gate73_#{System.unique_integer([:positive])}"
@@ -122,7 +122,7 @@ defmodule RaftEx.Integration.Phase1GateTest do
   test "7.4 concurrent membership changes admit exactly one" do
     dir = Path.join(System.tmp_dir!(), "gate74_#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
-    on_exit(fn -> File.rm_rf!(dir) end)
+    on_exit(fn -> File.rm_rf(dir) end)
     boot(dir)
 
     name = :"gate74_#{System.unique_integer([:positive])}"

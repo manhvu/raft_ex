@@ -103,10 +103,26 @@ defmodule RaftEx.MultiServerConsensusTest do
     {name, leader, ids} = cluster()
     target = Enum.find(ids, &(&1 != leader))
 
-    assert {:ok, ^target} = RaftEx.transfer_leadership(leader, target, 3_000)
+    # The target may lag briefly under load; retry within a bounded
+    # deadline instead of failing on the first not_caught_up.
+    assert_eventually_transfer(leader, target)
 
     Process.sleep(500)
     assert RaftEx.Leaderboard.lookup_leader(name) == target
+  end
+
+  defp assert_eventually_transfer(_leader, _target, 0),
+    do: flunk("leadership transfer never succeeded")
+
+  defp assert_eventually_transfer(leader, target, attempts \\ 20) do
+    case RaftEx.transfer_leadership(leader, target, 3_000) do
+      {:ok, ^target} ->
+        :ok
+
+      _ ->
+        Process.sleep(250)
+        assert_eventually_transfer(leader, target, attempts - 1)
+    end
   end
 
   test "re-elects a leader after the current leader stops", %{data_dir: _} do

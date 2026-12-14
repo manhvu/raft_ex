@@ -164,7 +164,7 @@ The WAL SHALL honor the configured sync method (`:fsync`, `:datasync`, or `:none
 
 ### Requirement: WAL error propagation
 
-A WAL write, sync, truncate, or rotation failure SHALL be reported to the caller, SHALL NOT be swallowed or converted to success, and SHALL leave the WAL in a state from which recovery can proceed.
+A WAL write, sync, truncate, rotation, or recovery failure SHALL be reported to the caller, SHALL NOT be swallowed or converted to success, and SHALL leave the WAL in a state from which recovery can proceed.
 
 #### Scenario: Sync failure reported
 
@@ -209,3 +209,19 @@ A WAL read SHALL return only buffered entries whose indexes fall within the requ
 - **GIVEN** a buffer holding entries 3 through 9
 - **WHEN** entries 5 through 7 are read
 - **THEN** exactly entries 5, 6, and 7 are returned in that order
+
+### Requirement: WAL failures are staged, logged, and counted
+
+A WAL failure SHALL be reported as a structured `{:error, reason}` naming the failing WAL stage and cause, SHALL be logged and counted, and SHALL NOT be hidden by discarding a persistence result. BREAKING: reason shapes are normalized.
+
+#### Scenario: Truncate or rotation failure reported, not hidden
+
+- **GIVEN** a WAL whose truncation or rotation fails
+- **WHEN** the truncation or rotation is invoked
+- **THEN** the caller receives a structured error naming that stage, the failure is logged and counted, and the WAL on disk still recovers to the last valid record
+
+#### Scenario: Sync failure names its stage
+
+- **GIVEN** a WAL whose sync returns an error
+- **WHEN** a synchronous append runs
+- **THEN** the caller receives a structured error naming the sync stage and the entries are not acknowledged as durable

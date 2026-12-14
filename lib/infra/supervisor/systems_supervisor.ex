@@ -48,9 +48,12 @@ defmodule RaftEx.Infra.Supervisor.SystemsSupervisor do
           child_pid -> DynamicSupervisor.terminate_child(__MODULE__, child_pid)
         end
       catch
+        # Best-effort idempotent stop: an absent supervisor during
+        # shutdown is the expected no-op case, not a failure.
         :exit, _ -> :ok
       end
 
+    # Best-effort persistent_term cleanup (see catch above).
     try do
       :persistent_term.erase(pid_key(name))
     rescue

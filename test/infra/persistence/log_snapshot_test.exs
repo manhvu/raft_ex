@@ -34,7 +34,7 @@ defmodule RaftEx.Infra.Persistence.LogSnapshotTest do
 
     test "reading errors on an empty directory" do
       %{dir: dir} = self_dir()
-      assert {:error, :enoent} = LogSnapshot.read_meta(dir)
+      assert {:error, {:snapshot_read, :enoent}} = LogSnapshot.read_meta(dir)
       assert {:error, _} = LogSnapshot.recover(dir)
       assert {:error, _} = LogSnapshot.get_size(dir)
       assert {:error, _} = LogSnapshot.begin_read(dir, LogSnapshot.context())
@@ -44,8 +44,8 @@ defmodule RaftEx.Infra.Persistence.LogSnapshotTest do
       %{dir: dir} = self_dir()
       File.write!(Path.join(dir, "snapshot.dat"), <<"RASN", 99, 0::32, "data">>)
 
-      assert {:error, {:invalid_version, 99}} = LogSnapshot.recover(dir)
-      assert {:error, {:invalid_version, 99}} = LogSnapshot.validate(dir)
+      assert {:error, {:snapshot_read, {:invalid_version, 99}}} = LogSnapshot.recover(dir)
+      assert {:error, {:snapshot_read, {:invalid_version, 99}}} = LogSnapshot.validate(dir)
     end
   end
 
@@ -125,7 +125,7 @@ defmodule RaftEx.Infra.Persistence.LogSnapshotTest do
     test "recover rejects a file with an unrecognised format" do
       %{dir: dir} = self_dir()
       File.write!(Path.join(dir, "snapshot.dat"), "XXXX")
-      assert {:error, :invalid_format} = LogSnapshot.recover(dir)
+      assert {:error, {:snapshot_read, :invalid_format}} = LogSnapshot.recover(dir)
     end
 
     test "recover rejects a checksum mismatch" do
@@ -137,14 +137,14 @@ defmodule RaftEx.Infra.Persistence.LogSnapshotTest do
       <<magic::binary-size(4), version, _crc::32, rest::binary>> = File.read!(path)
       File.write!(path, [magic, <<version>>, <<0::32>>, rest])
 
-      assert {:error, :checksum_error} = LogSnapshot.recover(dir)
+      assert {:error, {:snapshot_read, :checksum_error}} = LogSnapshot.recover(dir)
     end
 
     test "read_meta propagates metadata parsing errors" do
       %{dir: dir} = self_dir()
       File.write!(Path.join(dir, "snapshot.dat"), "bad")
 
-      assert {:error, :invalid_format} = LogSnapshot.read_meta(dir)
+      assert {:error, {:snapshot_read, :invalid_format}} = LogSnapshot.read_meta(dir)
     end
 
     test "read_meta reports a truncated metadata blob" do
@@ -157,7 +157,7 @@ defmodule RaftEx.Infra.Persistence.LogSnapshotTest do
       %{dir: dir} = self_dir()
       File.write!(Path.join(dir, "snapshot.dat"), <<"RASN", 99, 0::32, 0::32>>)
 
-      assert {:error, {:invalid_version, 99}} = LogSnapshot.read_meta(dir)
+      assert {:error, {:snapshot_read, {:invalid_version, 99}}} = LogSnapshot.read_meta(dir)
       assert {:error, _} = LogSnapshot.begin_read(dir, LogSnapshot.context())
     end
 
@@ -165,7 +165,8 @@ defmodule RaftEx.Infra.Persistence.LogSnapshotTest do
       %{dir: dir} = self_dir()
       File.write!(Path.join(dir, "snapshot.dat"), "")
 
-      assert {:error, :unexpected_eof_when_parsing_header} = LogSnapshot.read_meta(dir)
+      assert {:error, {:snapshot_read, :unexpected_eof_when_parsing_header}} =
+               LogSnapshot.read_meta(dir)
     end
   end
 

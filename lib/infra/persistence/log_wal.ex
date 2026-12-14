@@ -1,4 +1,7 @@
 defmodule RaftEx.Infra.Persistence.LogWal do
+  alias RaftEx.Error
+  alias RaftEx.Infra.Persistence.LogWal.Codec
+
   @moduledoc """
   Write-ahead log process for RaftEx.
 
@@ -52,12 +55,7 @@ defmodule RaftEx.Infra.Persistence.LogWal do
   # v2 adds the byte size of the entries blob to the header, so recovery can
   # read it exactly.  v1 only stored a count and could not be read back.
   @version 2
-  # crc32
-  @footer_size 4
-
-  # Upper bound for a single WAL record payload. Records declaring more are
-  # treated as corrupt and stop recovery instead of allocating unbounded memory.
-  @max_blob_size 64_000_000
+  # crc32 footer size and max record payload live in LogWal.Codec.
 
   # Default flush interval in milliseconds
   @default_flush_interval 50
@@ -161,6 +159,8 @@ defmodule RaftEx.Infra.Persistence.LogWal do
           {:ok, RaftEx.Domain.Types.index(), RaftEx.Domain.Types.index()} | {:error, term()}
   def append(wal_name, uid, entries, timeout \\ 5_000) do
     GenServer.call(wal_name, {:append, uid, entries}, timeout)
+  catch
+    kind, reason -> {:error, {:wal_append, {kind, reason}}}
   end
 
   @doc """
@@ -186,6 +186,8 @@ defmodule RaftEx.Infra.Persistence.LogWal do
           :ok | {:error, term()}
   def truncate(wal_name, uid, index, timeout \\ 5_000) do
     GenServer.call(wal_name, {:truncate, uid, index}, timeout)
+  catch
+    kind, reason -> {:error, {:wal_truncate, {kind, reason}}}
   end
 
   @doc """
@@ -197,6 +199,8 @@ defmodule RaftEx.Infra.Persistence.LogWal do
           :ok | {:error, term()}
   def truncate_from(wal_name, uid, from_index, timeout \\ 5_000) do
     GenServer.call(wal_name, {:truncate_from, uid, from_index}, timeout)
+  catch
+    kind, reason -> {:error, {:wal_truncate, {kind, reason}}}
   end
 
   @doc """
@@ -211,6 +215,8 @@ defmodule RaftEx.Infra.Persistence.LogWal do
           :ok | {:error, term()}
   def replace_from(wal_name, uid, from_index, new_entries, timeout \\ 5_000) do
     GenServer.call(wal_name, {:replace_from, uid, from_index, new_entries}, timeout)
+  catch
+    kind, reason -> {:error, {:wal_truncate, {kind, reason}}}
   end
 
   @doc """
@@ -275,41 +281,13 @@ defmodule RaftEx.Infra.Persistence.LogWal do
 
   @impl GenServer
   def handle_call({:append, uid, entries}, from, state) do
-    {file, state} = ensure_file(uid, state)
+    case ensure_file_result(uid, state) do
+      {:error, reason, state} ->
+        _ = Error.report(:wal_append, reason)
+        reply_or_noreply(from, {:error, reason}, state)
 
-    cond do
-      entries == [] ->
-        state = put_file(uid, file, state)
-        reply_or_noreply(from, {:ok, file.first_index, file.last_index}, state)
-
-      reply_target?(from) ->
-        prior_size = file.buffer_size
-        file = add_to_buffer(entries, file)
-        {first, last} = entry_range(entries)
-        file = %{file | pending_sync: [{from, first, last} | file.pending_sync]}
-
-        cond do
-          file.buffer_size >= max_batch_size(state.config) ->
-            file = finish_flush(file, state.config)
-            {:noreply, put_file(uid, file, state)}
-
-          prior_size > 0 or state.flush_scheduled? or queued_appends?() ->
-            {:noreply, schedule_flush(put_file(uid, file, state))}
-
-          true ->
-            # No other append is waiting, so there is nothing to group with.
-            # Flush now instead of paying for a self-message round trip.
-            file = finish_flush(file, state.config)
-            {:noreply, put_file(uid, file, state)}
-        end
-
-      true ->
-        # A direct callback invocation with no real caller: buffer the entries
-        # without scheduling a group commit.
-        file = add_to_buffer(entries, file)
-        file = flush_if_full(file, state.config)
-        state = put_file(uid, file, state)
-        {:reply, {:ok, file.first_index, file.last_index}, state}
+      {:ok, file, state} ->
+        append_with_file(uid, file, entries, from, state)
     end
   end
 
@@ -347,14 +325,19 @@ defmodule RaftEx.Infra.Persistence.LogWal do
   end
 
   def handle_call({:replace_from, uid, from_index, new_entries}, _from, state) do
-    {file, state} = ensure_file(uid, state)
+    case ensure_file_result(uid, state) do
+      {:error, reason, state} ->
+        _ = Error.report(:wal_truncate, reason)
+        {:reply, {:error, reason}, state}
 
-    case apply_replace_from(file, from_index, new_entries, state.config) do
-      {:ok, file} ->
-        {:reply, :ok, put_file(uid, file, state)}
+      {:ok, file, state} ->
+        case apply_replace_from(file, from_index, new_entries, state.config) do
+          {:ok, file} ->
+            {:reply, :ok, put_file(uid, file, state)}
 
-      {:error, reason, file} ->
-        {:reply, {:error, reason}, put_file(uid, file, state)}
+          {:error, reason, file} ->
+            {:reply, {:error, reason}, put_file(uid, file, state)}
+        end
     end
   end
 
@@ -399,13 +382,57 @@ defmodule RaftEx.Infra.Persistence.LogWal do
     {:reply, entries, state}
   end
 
+  defp append_with_file(uid, file, entries, from, state) do
+    cond do
+      entries == [] ->
+        state = put_file(uid, file, state)
+        reply_or_noreply(from, {:ok, file.first_index, file.last_index}, state)
+
+      reply_target?(from) ->
+        prior_size = file.buffer_size
+        file = add_to_buffer(entries, file)
+        {first, last} = entry_range(entries)
+        file = %{file | pending_sync: [{from, first, last} | file.pending_sync]}
+
+        cond do
+          file.buffer_size >= max_batch_size(state.config) ->
+            file = finish_flush(file, state.config)
+            {:noreply, put_file(uid, file, state)}
+
+          prior_size > 0 or state.flush_scheduled? or queued_appends?() ->
+            {:noreply, schedule_flush(put_file(uid, file, state))}
+
+          true ->
+            # No other append is waiting, so there is nothing to group with.
+            # Flush now instead of paying for a self-message round trip.
+            file = finish_flush(file, state.config)
+            {:noreply, put_file(uid, file, state)}
+        end
+
+      true ->
+        # A direct callback invocation with no real caller: buffer the entries
+        # without scheduling a group commit.
+        file = add_to_buffer(entries, file)
+        file = flush_if_full(file, state.config)
+        state = put_file(uid, file, state)
+        {:reply, {:ok, file.first_index, file.last_index}, state}
+    end
+  end
+
   @impl GenServer
   def handle_cast({:append_async, uid, entries, reply_to}, state) do
-    {file, state} = ensure_file(uid, state)
-    file = add_to_buffer(entries, file)
-    file = maybe_flush_async(file, reply_to, state.config)
-    state = put_file(uid, file, state)
-    {:noreply, state}
+    case ensure_file_result(uid, state) do
+      {:error, reason, state} ->
+        _ = Error.report(:wal_append, reason)
+        if is_pid(reply_to), do: send(reply_to, {:wal_written, {:error, reason}})
+        {:noreply, state}
+
+      {:ok, file, state} ->
+        file = add_to_buffer(entries, file)
+        file = maybe_flush_async(file, reply_to, state.config)
+        state = put_file(uid, file, state)
+        {:noreply, state}
+    end
   end
 
   @impl GenServer
@@ -457,40 +484,45 @@ defmodule RaftEx.Infra.Persistence.LogWal do
   # ---------------------------------------------------------------------------
 
   # Return the WAL file for `uid`, opening (and recovering) it on first use.
-  defp ensure_file(uid, state) do
+  # Open/mkdir failures are returned as {:error, reason, state} instead of
+  # crashing the WAL process: callers reply with a structured error and the
+  # server can retry once the filesystem problem is resolved.
+  defp ensure_file_result(uid, state) do
     case Map.fetch(state.files, uid) do
       {:ok, file} ->
-        {file, state}
+        {:ok, file, state}
 
       :error ->
         dir = Map.get(state.config, :dir, Map.get(state.config, :data_dir, "."))
         server_dir = Path.join(dir, to_string(uid))
         path = Path.join(server_dir, "wal.dat")
-        :ok = File.mkdir_p!(Path.dirname(path))
 
-        checksums = compute_checksums?(state.config)
-        {first_index, last_index, _entries} = recover_all_entries(server_dir, checksums)
+        with :ok <- File.mkdir_p(Path.dirname(path)),
+             {:ok, fd} <- :file.open(path, [:append, :binary, :raw]),
+             {:ok, file_size} <- :file.position(fd, :eof) do
+          checksums = compute_checksums?(state.config)
+          {first_index, last_index, _entries} = recover_all_entries(server_dir, checksums)
 
-        # Entries already in the file must not be buffered again: they are
-        # recovered into the server's log state by `Log.init/1`, and rewriting
-        # them here would duplicate them on every restart.
-        {:ok, fd} = :file.open(path, [:append, :binary, :raw])
-        {:ok, file_size} = :file.position(fd, :eof)
+          # Entries already in the file must not be buffered again: they are
+          # recovered into the server's log state by `Log.init/1`, and rewriting
+          # them here would duplicate them on every restart.
+          file = %{
+            path: path,
+            fd: fd,
+            buffer: [],
+            buffer_size: 0,
+            pending_sync: [],
+            pending_writes: [],
+            first_index: first_index,
+            last_index: last_index,
+            file_size: file_size,
+            rotation_seq: next_rotation_seq(server_dir)
+          }
 
-        file = %{
-          path: path,
-          fd: fd,
-          buffer: [],
-          buffer_size: 0,
-          pending_sync: [],
-          pending_writes: [],
-          first_index: first_index,
-          last_index: last_index,
-          file_size: file_size,
-          rotation_seq: next_rotation_seq(server_dir)
-        }
-
-        {file, %{state | files: Map.put(state.files, uid, file)}}
+          {:ok, file, %{state | files: Map.put(state.files, uid, file)}}
+        else
+          {:error, reason} -> {:error, reason, state}
+        end
     end
   end
 
@@ -853,17 +885,11 @@ defmodule RaftEx.Infra.Persistence.LogWal do
         [header, entries_binary]
       end
 
-    case :file.write(fd, data) do
-      :ok -> {:ok, :erlang.iolist_size(data)}
-      {:error, reason} -> {:error, reason}
-    end
+    with :ok <- :file.write(fd, data), do: {:ok, :erlang.iolist_size(data)}
   end
 
   defp sync_fd(fd) do
-    case :file.sync(fd) do
-      :ok -> :ok
-      {:error, reason} -> {:error, reason}
-    end
+    :file.sync(fd)
   catch
     _, reason -> {:error, reason}
   end
@@ -994,7 +1020,7 @@ defmodule RaftEx.Infra.Persistence.LogWal do
             entries
           end)
 
-        recovered_range(all)
+        Codec.recovered_range(all)
     end
   end
 
@@ -1064,148 +1090,7 @@ defmodule RaftEx.Infra.Persistence.LogWal do
   end
 
   defp do_recover_file(wal_file, compute_checksums) do
-    case :prim_file.read_file_info(wal_file) do
-      {:ok, _info} ->
-        case :file.open(wal_file, [:read, :binary, :raw]) do
-          {:ok, fd} ->
-            entries =
-              fd
-              |> do_recover(compute_checksums, [])
-              |> Enum.reverse()
-
-            :file.close(fd)
-            recovered_range(entries)
-
-          _ ->
-            {0, 0, []}
-        end
-
-      _ ->
-        {0, 0, []}
-    end
-  end
-
-  defp recovered_range([]), do: {0, 0, []}
-
-  defp recovered_range(recovered) do
-    {first_idx, _, _} = hd(recovered)
-    {last_idx, _, _} = List.last(recovered)
-    {first_idx, last_idx, recovered}
-  end
-
-  defp do_recover(fd, compute_checksums, acc) do
-    case :file.read(fd, 5) do
-      {:ok, <<@magic::32-unsigned, version::8-unsigned>>} ->
-        do_recover_records(fd, version, compute_checksums, acc)
-
-      _ ->
-        # Not a WAL file (or a truncated header): stop.
-        acc
-    end
-  end
-
-  defp do_recover_records(fd, @version, compute_checksums, acc) do
-    case read_exact(fd, 8) do
-      {:ok, <<count::32-unsigned, blob_size::32-unsigned>>} ->
-        cond do
-          blob_size > @max_blob_size ->
-            # Implausible length: stop instead of allocating.
-            acc
-
-          true ->
-            header =
-              <<@magic::32-unsigned, @version::8-unsigned, count::32-unsigned,
-                blob_size::32-unsigned>>
-
-            case read_exact(fd, blob_size) do
-              {:ok, entries_binary} ->
-                recover_verified_record(fd, compute_checksums, header, entries_binary, acc)
-
-              _ ->
-                # Truncated payload (:eof or short read): stop, keep prior records.
-                acc
-            end
-        end
-
-      _ ->
-        # Truncated header: stop.
-        acc
-    end
-  end
-
-  # v1 only stored a count, so the blob size had to be estimated and the
-  # checksum footer was effectively unreadable.  There is no reliable way to
-  # decode those files; stop instead of returning half a log.
-  defp do_recover_records(_fd, _version, _compute_checksums, acc), do: acc
-
-  defp recover_verified_record(fd, compute_checksums, header, entries_binary, acc) do
-    if compute_checksums do
-      case read_exact(fd, @footer_size) do
-        {:ok, <<expected_crc::32-unsigned>>} ->
-          actual_crc = :erlang.crc32([header, entries_binary])
-
-          if actual_crc == expected_crc do
-            case decode(entries_binary) do
-              {:ok, decoded} -> do_recover(fd, compute_checksums, Enum.reverse(decoded, acc))
-              :error -> acc
-            end
-          else
-            # Checksum mismatch: stop at the last valid record.
-            acc
-          end
-
-        _ ->
-          acc
-      end
-    else
-      case decode(entries_binary) do
-        {:ok, decoded} -> do_recover(fd, compute_checksums, Enum.reverse(decoded, acc))
-        :error -> acc
-      end
-    end
-  end
-
-  defp decode(binary) do
-    {:ok, :erlang.binary_to_term(binary, [:safe])}
-  rescue
-    ArgumentError -> :error
-  catch
-    _, _ -> :error
-  end
-
-  # Read exactly `n` bytes unless the file ends first. Returns
-  # `{:ok, binary}` only when all `n` bytes were read; `:eof` and short
-  # reads stop recovery. `n = 0` returns an empty binary without reading.
-  defp read_exact(_fd, 0), do: {:ok, <<>>}
-
-  defp read_exact(fd, n) when is_integer(n) and n > 0 do
-    read_exact(fd, n, [])
-  end
-
-  defp read_exact(_fd, 0, acc), do: {:ok, :erlang.iolist_to_binary(Enum.reverse(acc))}
-
-  defp read_exact(fd, remaining, acc) when remaining > 0 do
-    case :file.read(fd, remaining) do
-      {:ok, bin} when is_binary(bin) ->
-        got = byte_size(bin)
-
-        cond do
-          got == remaining ->
-            {:ok, :erlang.iolist_to_binary(Enum.reverse([bin | acc]))}
-
-          got > 0 ->
-            read_exact(fd, remaining - got, [bin | acc])
-
-          true ->
-            :eof
-        end
-
-      :eof ->
-        :eof
-
-      {:error, _} = err ->
-        err
-    end
+    Codec.do_recover_file(wal_file, compute_checksums)
   end
 
   defp start_flush_timer do
@@ -1223,6 +1108,10 @@ defmodule RaftEx.Infra.Persistence.LogWal do
   def overview(wal_name) do
     GenServer.call(wal_name, :overview, 5_000)
   catch
-    _, _ -> %{files: 0, first_index: 0, last_index: 0, buffer_size: 0, pending_writes: 0}
+    kind, reason ->
+      # Best-effort observability read: log/count the failure, keep the
+      # empty-overview shape callers already handle.
+      _ = Error.report(:wal_read, {kind, reason})
+      %{files: 0, first_index: 0, last_index: 0, buffer_size: 0, pending_writes: 0}
   end
 end

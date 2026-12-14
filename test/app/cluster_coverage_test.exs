@@ -75,6 +75,7 @@ defmodule RaftEx.App.ClusterCoverageTest do
   test "form_cluster rejects a cluster with no local participants" do
     remote = :"remote_only_#{System.unique_integer([:positive])}@invalid.host"
 
-    assert {:error, :no_local_servers} = Cluster.form_cluster(:remote_only, machine(), [remote])
+    assert {:error, {:startup, :no_local_servers}} =
+             Cluster.form_cluster(:remote_only, machine(), [remote])
   end
 end

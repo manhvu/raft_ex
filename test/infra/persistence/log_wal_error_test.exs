@@ -46,7 +46,7 @@ defmodule RaftEx.Infra.Persistence.LogWalErrorTest do
     }
 
     # The injected failure is reported and in-memory state is untouched.
-    assert {:error, :wal_down} = Log.replace_from(2, [{2, 2, :new}], log)
+    assert {:error, {:wal_truncate, :wal_down}} = Log.replace_from(2, [{2, 2, :new}], log)
     assert log.entries[2] == {1, 1, :b}
 
     # After the fault clears (real WAL), the same operation succeeds and the
@@ -90,7 +90,7 @@ defmodule RaftEx.Infra.Persistence.LogWalErrorTest do
     # The old file is untouched and the server still works.
     {_first, last, recovered} = LogWal.recover(%{data_dir: server})
     assert last == 2
-    assert length(recovered) == 2
+    assert [_, _] = recovered
 
     assert :ok = LogWal.truncate(name, uid, 1)
 

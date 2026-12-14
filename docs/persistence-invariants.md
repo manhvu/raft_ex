@@ -53,6 +53,17 @@ in ascending index order across rotations. Truncation and replacement
 consolidate all retained entries into `wal.dat` and delete superseded
 rotated files.
 
+## Module boundaries
+
+- `Log` is the facade; reads/fold live in `Log.Reads`, snapshot/checkpoint
+  lifecycle in `Log.Snapshots`, and server-config files in `Log.Config`.
+- `LogWal` owns the client API and GenServer callbacks; record
+  recovery/decode lives in `LogWal.Codec` (on-disk format unchanged).
+- `LogSegmentWriter` owns segment lifecycle; entry/header
+  serialization lives in `LogSegmentWriter.Serialization`.
+- `LogSnapshot`, `LogMeta`, `SharedWal`, and the `Snapshot` behaviour
+  remain single cohesive modules.
+
 ## Recovery validation
 
 Recovery reads each record's header, rejects implausible blob lengths

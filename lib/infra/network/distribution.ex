@@ -4,6 +4,7 @@ defmodule RaftEx.Infra.Network.Distribution do
   """
 
   require Logger
+  alias RaftEx.Error
 
   @doc false
   def set_cookie(_cookie) do
@@ -20,7 +21,7 @@ defmodule RaftEx.Infra.Network.Distribution do
     cookie = Access.get(opts, :cookie, :raft_ex)
     set_cookie(cookie)
 
-    case Node.start(:hidden) do
+    case Node.start(hidden_node_name(), hidden: true) do
       {:ok, pid} when is_pid(pid) ->
         Logger.info("RaftEx.Infra.Network.Distribution: started hidden node #{inspect(node())}")
         pid
@@ -43,6 +44,22 @@ defmodule RaftEx.Infra.Network.Distribution do
   defp already_started do
     Logger.debug("RaftEx.Infra.Network.Distribution: node already started")
     :ok
+  end
+
+  # A hidden node still needs a name of its own; deriving one from the
+  # hostname lets Node.start/2 bring distribution up as hidden. Hostnames
+  # without a dot are not valid longnames (peers using @127.0.0.1 longnames
+  # cannot connect to them), so fall back to the loopback longname then.
+  defp hidden_node_name do
+    host =
+      case :inet.gethostname() do
+        {:ok, name} -> to_string(name)
+        _ -> "127.0.0.1"
+      end
+
+    host = if String.contains?(host, "."), do: host, else: "127.0.0.1"
+
+    String.to_atom("raft_ex_hidden@#{host}")
   end
 
   @doc """
@@ -76,11 +93,8 @@ defmodule RaftEx.Infra.Network.Distribution do
         false
     end
   rescue
-    _ ->
-      Logger.warning(
-        "RaftEx.Infra.Network.Distribution: error connecting to seed #{inspect(seed)}"
-      )
-
+    exception ->
+      _ = Error.report(:transport_send, exception)
       false
   end
 

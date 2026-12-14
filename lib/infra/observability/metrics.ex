@@ -38,7 +38,7 @@ defmodule RaftEx.Infra.Observability.Metrics do
   end
 
   @doc "Increment a counter by `amount` (default 1)."
-  @spec inc(atom() | String.t(), number()) :: :ok
+  @spec inc(term(), number()) :: :ok
   def inc(name, amount \\ 1) do
     key = {:counter, name}
 
@@ -54,21 +54,19 @@ defmodule RaftEx.Infra.Observability.Metrics do
   end
 
   @doc "Set a gauge value."
-  @spec set(atom() | String.t(), number()) :: :ok
+  @spec set(term(), number()) :: :ok
   def set(name, value) do
-    try do
+    :ets.insert(@table, {{:gauge, name}, value})
+    :ok
+  rescue
+    ArgumentError ->
+      init()
       :ets.insert(@table, {{:gauge, name}, value})
       :ok
-    rescue
-      ArgumentError ->
-        init()
-        :ets.insert(@table, {{:gauge, name}, value})
-        :ok
-    end
   end
 
   @doc "Record a latency observation (milliseconds) into a histogram."
-  @spec observe(atom() | String.t(), number()) :: :ok
+  @spec observe(term(), number()) :: :ok
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   def observe(name, value) do
     key = {:hist, name}
@@ -118,13 +116,11 @@ defmodule RaftEx.Infra.Observability.Metrics do
   end
 
   @doc "Read a single metric value (counter/gauge) or histogram tuple."
-  @spec get(atom() | String.t()) :: term()
+  @spec get(term()) :: term()
   def get(name) do
-    try do
-      lookup_counter(name) || lookup_gauge(name) || lookup_hist(name)
-    rescue
-      ArgumentError -> nil
-    end
+    lookup_counter(name) || lookup_gauge(name) || lookup_hist(name)
+  rescue
+    ArgumentError -> nil
   end
 
   defp lookup_counter(name) do
@@ -174,11 +170,9 @@ defmodule RaftEx.Infra.Observability.Metrics do
   @doc "Reset all metrics."
   @spec reset() :: :ok
   def reset do
-    try do
-      :ets.delete_all_objects(@table)
-      :ok
-    rescue
-      ArgumentError -> :ok
-    end
+    :ets.delete_all_objects(@table)
+    :ok
+  rescue
+    ArgumentError -> :ok
   end
 end

@@ -33,10 +33,12 @@ defmodule RaftEx.Infra.Persistence.Log do
 
   require Logger
 
-  alias RaftEx.Domain.LruCache
+  alias RaftEx.Error
   alias RaftEx.Infra.Filesystem
+  alias RaftEx.Infra.Persistence.Log.Config
+  alias RaftEx.Infra.Persistence.Log.Reads
+  alias RaftEx.Infra.Persistence.Log.Snapshots
   alias RaftEx.Infra.Persistence.LogMeta
-  alias RaftEx.Infra.Persistence.LogSegmentWriter
   alias RaftEx.Infra.Persistence.LogSnapshot
   alias RaftEx.Infra.Persistence.LogWal
 
@@ -284,10 +286,9 @@ defmodule RaftEx.Infra.Persistence.Log do
         # WAL write succeeded, now update in-memory state in one pass.
         {:ok, apply_entries(entries, state)}
 
-      {:error, reason} ->
-        Logger.error("RaftEx.Infra.Persistence.Log: WAL write failed: #{inspect(reason)}")
-        # Return error without modifying in-memory state
-        {:error, reason}
+      {:error, _reason} = error ->
+        # Staged, logged and counted; in-memory state stays untouched.
+        Error.report_result(:wal_append, error)
     end
   end
 
@@ -355,207 +356,19 @@ defmodule RaftEx.Infra.Persistence.Log do
           atom()
         ) :: {term(), t()}
 
-  def fold(from, to, fun, acc, state, strategy \\ :error)
+  defdelegate fold(from, to, fun, acc, state, strategy \\ :error),
+    to: Reads
 
-  def fold(from, to, fun, acc, %__MODULE__{range: {start, _ending}} = state, :error)
-      when to >= from and to >= start do
-    found = entries_in_range(state.entries, from, to)
-    # Cold entries evicted to sealed segments are merged back so a range
-    # spanning memory and segments reads correctly (13.2).
-    all =
-      (found ++ backfill_from_segments(state, from, to, found))
-      |> Enum.sort_by(fn {idx, _, _} -> idx end)
-      |> Enum.uniq_by(fn {idx, _, _} -> idx end)
+  defdelegate sparse_read(indexes, state), to: Reads
 
-    {final_acc, _} =
-      Enum.reduce(all, {acc, state}, fn entry, {acc_acc, st} ->
-        {fun.(entry, acc_acc), st}
-      end)
+  defdelegate partial_read(indexes, state, transform_fun),
+    to: Reads
 
-    {final_acc, state}
-  end
+  defdelegate execute_read_plan(plan, flru, transform_fun, options),
+    to: Reads
 
-  def fold(from, to, fun, acc, %__MODULE__{} = state, :return) do
-    fold(from, to, fun, acc, state, :error)
-  end
+  defdelegate read_plan_info(plan), to: Reads
 
-  def fold(_from, _to, _fun, acc, state, _strategy), do: {acc, state}
-
-  # Fetch indexes missing from memory from sealed segments. Returns [] when
-  # segment storage is disabled, unavailable, or fails.
-  defp backfill_from_segments(
-         %{segment_enabled?: true, segment_writer: seg} = _state,
-         from,
-         to,
-         found
-       )
-       when not is_nil(seg) do
-    have = MapSet.new(found, fn {idx, _, _} -> idx end)
-    missing = for idx <- from..to//1, not MapSet.member?(have, idx), do: idx
-
-    case missing do
-      [] ->
-        []
-
-      [first | _] ->
-        last = List.last(missing)
-
-        try do
-          case LogSegmentWriter.read(seg, first, last) do
-            {:ok, entries} -> entries
-            _ -> []
-          end
-        rescue
-          _ -> []
-        catch
-          _, _ -> []
-        end
-    end
-  end
-
-  defp backfill_from_segments(_state, _from, _to, _found), do: []
-
-  # A short range over a large log is probed index by index, which avoids
-  # scanning the whole entries map. A range wider than the map (a sparse log,
-  # or a range larger than the log) falls back to filtering the map.
-  defp entries_in_range(entries, from, to) do
-    span = to - from + 1
-
-    if span <= map_size(entries) do
-      for idx <- from..to, entry = Map.get(entries, idx), do: entry
-    else
-      entries
-      |> Enum.filter(fn {idx, _} -> idx >= from and idx <= to end)
-      |> Enum.sort_by(fn {idx, _} -> idx end)
-      |> Enum.map(fn {_idx, entry} -> entry end)
-    end
-  end
-
-  @doc """
-  Read specific entries by index.
-
-  Returns `{entries, state}` where entries is a list of `{index, term, command}` tuples.
-  """
-  @spec sparse_read([RaftEx.Domain.Types.index()], t()) :: {[term()], t()}
-  def sparse_read(indexes, %__MODULE__{} = state) do
-    {found, missing} =
-      Enum.reduce(indexes, {[], []}, fn idx, {es, ms} ->
-        case Map.get(state.entries, idx) do
-          nil -> {es, [idx | ms]}
-          entry -> {[entry | es], ms}
-        end
-      end)
-
-    extra =
-      case {missing, state} do
-        {[], _} ->
-          []
-
-        {_, %{segment_enabled?: true, segment_writer: seg}} when not is_nil(seg) ->
-          wanted = MapSet.new(missing)
-
-          try do
-            case LogSegmentWriter.read(seg, Enum.min(missing), Enum.max(missing)) do
-              {:ok, entries} ->
-                Enum.filter(entries, fn {idx, _, _} -> MapSet.member?(wanted, idx) end)
-
-              _ ->
-                []
-            end
-          rescue
-            _ -> []
-          catch
-            _, _ -> []
-          end
-
-        _ ->
-          []
-      end
-
-    {Enum.sort_by(Enum.reverse(found) ++ extra, fn {idx, _, _} -> idx end), state}
-  end
-
-  @doc """
-  Build a read plan for partial reads.
-
-  Returns a map with `:dir`, `:read`, and `:plan` keys indicating
-  which entries are in memory vs need to be read from disk.
-  """
-  @spec partial_read(
-          [RaftEx.Domain.Types.index()],
-          t(),
-          (RaftEx.Domain.Types.index(), RaftEx.Domain.Types.term_num(), term() -> term())
-        ) :: %{dir: Path.t(), read: map(), plan: list()}
-  def partial_read(indexes, %__MODULE__{} = state, _transform_fun) do
-    {in_memory, need_disk} =
-      Enum.split_with(indexes, fn idx ->
-        Map.has_key?(state.entries, idx)
-      end)
-
-    read_map =
-      in_memory
-      |> Enum.into(%{}, fn idx ->
-        {idx, Map.get(state.entries, idx)}
-      end)
-
-    plan =
-      Enum.map(need_disk, fn idx ->
-        {:read_from_segment, idx}
-      end)
-
-    %{
-      dir: state.data_dir,
-      read: read_map,
-      plan: plan
-    }
-  end
-
-  @doc """
-  Execute a read plan, fetching entries from disk as needed.
-  """
-  @spec execute_read_plan(map(), term(), (term() -> term()), keyword()) ::
-          {map(), term()}
-  def execute_read_plan(plan, flru, transform_fun, _options) do
-    # In a full implementation, this would read from segment files
-    # For now, return what we have in the plan
-    results =
-      plan.read
-      |> Map.new(fn {idx, entry} ->
-        case entry do
-          {^idx, term, cmd} ->
-            {idx, transform_fun.(idx, term, cmd)}
-
-          _ ->
-            {idx, nil}
-        end
-      end)
-
-    {results, flru || LruCache.new(1, nil)}
-  end
-
-  @doc """
-  Get information about a read plan.
-  """
-  @spec read_plan_info(map()) :: %{
-          num_read: non_neg_integer(),
-          num_in_segments: non_neg_integer(),
-          num_segments: non_neg_integer()
-        }
-  def read_plan_info(plan) do
-    %{
-      num_read: map_size(plan.read),
-      num_in_segments: length(plan.plan),
-      num_segments: 0
-    }
-  end
-
-  # ---------------------------------------------------------------------------
-  # Index and Term Queries
-  # ---------------------------------------------------------------------------
-
-  @doc """
-  Get the last index and term in the log.
-  """
   @spec last_index_term(t()) :: {RaftEx.Domain.Types.index(), RaftEx.Domain.Types.term_num()}
   def last_index_term(%__MODULE__{range: {_, last}, last_term: lt}), do: {last, lt}
   def last_index_term(%__MODULE__{current_snapshot: nil}), do: {0, 0}
@@ -584,336 +397,71 @@ defmodule RaftEx.Infra.Persistence.Log do
   def next_index(%__MODULE__{current_snapshot: {snap_idx, _}}), do: snap_idx + 1
   def next_index(%__MODULE__{current_snapshot: nil}), do: 0
 
-  @doc """
-  Fetch the term for a specific index.
-  """
-  @spec fetch_term(RaftEx.Domain.Types.index(), t()) ::
-          {RaftEx.Domain.Types.term_num() | nil, t()}
-  def fetch_term(idx, %__MODULE__{} = state) do
-    case Map.get(state.entries, idx) do
-      {^idx, term, _} -> {term, state}
-      nil -> fetch_term_from_segment(idx, state)
-    end
-  end
+  defdelegate fetch_term(idx, state), to: Reads
 
-  # Cold read for entries evicted to sealed segments (13.2). When segment
-  # storage is disabled this is a plain miss.
-  defp fetch_term_from_segment(idx, %{segment_enabled?: true, segment_writer: seg} = state)
-       when not is_nil(seg) do
-    try do
-      case LogSegmentWriter.read_entry(seg, idx) do
-        {:ok, {^idx, term, _}} -> {term, state}
-        _ -> {nil, state}
-      end
-    rescue
-      _ -> {nil, state}
-    catch
-      _, _ -> {nil, state}
-    end
-  end
+  defdelegate snapshot_state(state), to: Snapshots
+  defdelegate snapshot_size(state), to: Snapshots
 
-  defp fetch_term_from_segment(_idx, state), do: {nil, state}
+  defdelegate set_snapshot_state(snap_state, state),
+    to: Snapshots
 
-  # ---------------------------------------------------------------------------
-  # Snapshot Operations
-  # ---------------------------------------------------------------------------
+  defdelegate install_snapshot(idx_term, mac_mod, live_indexes, state),
+    to: Snapshots
 
-  @doc """
-  Get the current snapshot state.
-  """
-  @spec snapshot_state(t()) :: term() | nil
-  def snapshot_state(%__MODULE__{snapshot_state: ss}), do: ss
+  defdelegate recover_snapshot(state), to: Snapshots
+  defdelegate snapshot_cluster(state), to: Snapshots
+  defdelegate snapshot_index_term(state), to: Snapshots
 
-  @doc """
-  Get the size of the current snapshot.
-  """
-  @spec snapshot_size(t()) :: non_neg_integer() | nil
-  def snapshot_size(%__MODULE__{} = state) do
-    file = Path.join(Path.join(state.data_dir, "snapshot"), "snapshot.dat")
+  defdelegate update_release_cursor(idx, cluster, mac_ctx, mac_state, state),
+    to: Snapshots
 
-    case File.stat(file) do
-      {:ok, stat} -> stat.size
-      {:error, _} -> nil
-    end
-  end
+  defdelegate checkpoint(idx, cluster, mac_ctx, mac_state, state),
+    to: Snapshots
 
-  @doc """
-  Set the snapshot state.
-  """
-  @spec set_snapshot_state(term(), t()) :: t()
-  def set_snapshot_state(snap_state, state), do: %{state | snapshot_state: snap_state}
+  defdelegate promote_checkpoint(idx, state), to: Snapshots
 
-  @doc """
-  Install a snapshot at the given index and term.
-
-  This clears all log entries up to and including the snapshot index.
-  """
-  @spec install_snapshot(
-          {RaftEx.Domain.Types.index(), RaftEx.Domain.Types.term_num()},
-          module(),
-          [RaftEx.Domain.Types.index()],
-          t()
-        ) :: {:ok, t(), [term()]}
-  def install_snapshot({snap_idx, snap_term} = idx_term, _mac_mod, live_indexes, state) do
-    uid = if is_map(state.cfg), do: Map.get(state.cfg, :uid), else: nil
-
-    if uid != nil and state.wal_name != nil do
-      try do
-        LogWal.truncate(state.wal_name, uid, snap_idx)
-      catch
-        _, _ -> :ok
-      end
-    end
-
-    # Remove entries up to snapshot index
-    new_entries =
-      state.entries
-      |> Enum.reject(fn {idx, _} -> idx <= snap_idx end)
-      |> Enum.into(%{})
-
-    # Clear ETS table entries up to snapshot
-    if state.mem_table do
-      :ets.select_delete(state.mem_table, [{{:"$1", :_, :_}, [{:"=<", :"$1", snap_idx}], [true]}])
-    end
-
-    new_range =
-      if map_size(new_entries) > 0 do
-        {first_idx, _} = Enum.min_by(new_entries, fn {idx, _} -> idx end)
-        {last_idx, _} = Enum.max_by(new_entries, fn {idx, _} -> idx end)
-        {first_idx, last_idx}
-      else
-        {snap_idx, snap_idx}
-      end
-
-    # The installed snapshot is the new durability floor: term tracking
-    # follows the retained entries, or the snapshot itself when none remain.
-    {last_idx, last_term} =
-      case Enum.max_by(new_entries, fn {i, _} -> i end, fn -> nil end) do
-        {i, {_, t, _}} -> {i, t}
-        nil -> {snap_idx, snap_term}
-      end
-
-    new_state = %{
-      state
-      | current_snapshot: idx_term,
-        snapshot_state: nil,
-        entries: new_entries,
-        range: new_range,
-        last_term: last_term,
-        last_written_index_term: {last_idx, last_term},
-        live_indexes: live_indexes,
-        next_index: max(snap_idx, last_idx) + 1
-    }
-
-    {:ok, new_state, []}
-  end
-
-  @doc """
-  Recover snapshot state from disk.
-  """
-  @spec recover_snapshot(t()) :: term() | nil
-  def recover_snapshot(%__MODULE__{snapshot_state: ss}), do: ss
-
-  @doc """
-  Membership recorded in the loaded snapshot, or `nil` for legacy snapshots.
-  """
-  @spec snapshot_cluster(t()) :: map() | nil
-  def snapshot_cluster(%__MODULE__{snapshot_cluster: cluster}), do: cluster
-
-  @doc """
-  Get the current snapshot index and term.
-  """
-  @spec snapshot_index_term(t()) ::
-          {RaftEx.Domain.Types.index(), RaftEx.Domain.Types.term_num()} | nil
-  def snapshot_index_term(%__MODULE__{current_snapshot: cs}), do: cs
-
-  # ---------------------------------------------------------------------------
-  # Checkpoint and Release Cursor
-  # ---------------------------------------------------------------------------
-
-  @doc """
-  Update the release cursor for snapshot management.
-  """
-  @spec update_release_cursor(
-          RaftEx.Domain.Types.index(),
-          atom(),
-          {module(), term()},
-          term(),
-          t()
-        ) :: {t(), [term()]}
-  def update_release_cursor(idx, cluster, mac_ctx, mac_state, state) do
-    checkpoint(idx, cluster, mac_ctx, mac_state, state)
-  end
-
-  @doc """
-  Create a checkpoint at the given index.
-  """
-  @spec checkpoint(
-          RaftEx.Domain.Types.index(),
-          atom(),
-          map(),
-          term(),
-          t()
-        ) :: {t(), [term()]}
-  def checkpoint(_idx, _cluster, _mac_ctx, _mac_state, %__MODULE__{cfg: cfg} = state)
-      when not is_map(cfg),
-      do: {state, []}
-
-  def checkpoint(_idx, _cluster, _mac_ctx, _mac_state, %__MODULE__{data_dir: dir} = state)
-      when not is_binary(dir),
-      do: {state, []}
-
-  def checkpoint(idx, cluster, {mac_ver, _mac_mod}, mac_state, %__MODULE__{} = state) do
-    snap_mod = Map.get(state.cfg, :snapshot_module, LogSnapshot)
-    snap_dir = Path.join(state.data_dir, "snapshot")
-    :ok = Filesystem.make_dir(snap_dir)
-
-    {term, _} = fetch_term(idx, state)
-    snap_term = if is_integer(term), do: term, else: Map.get(state, :last_term, 0)
-
-    meta = %{
-      index: idx,
-      term: snap_term,
-      cluster: storable_cluster(cluster),
-      machine_version: mac_ver
-    }
-
-    case snap_mod.write(snap_dir, meta, mac_state, true) do
-      {:ok, _bytes} ->
-        compact_after_snapshot(idx, snap_term, mac_state, state)
-
-      {:error, reason} ->
-        Logger.error("RaftEx.Log: checkpoint failed: #{inspect(reason)}")
-        {state, []}
-    end
-  end
-
-  defp compact_after_snapshot(idx, snap_term, mac_state, state) do
-    # When segment storage is enabled, seal the compacted range first so
-    # cold reads keep working after the in-memory window is evicted; then
-    # drop fully covered segments (retention).
-    state =
-      case state do
-        %{segment_enabled?: true} ->
-          case seal_oldest(state, idx) do
-            {:ok, sealed} ->
-              delete_segments_up_to(sealed, idx)
-              sealed
-
-            {:error, _} ->
-              state
-          end
-
-        _ ->
-          state
-      end
-
-    new_entries =
-      state.entries
-      |> Enum.reject(fn {i, _} -> i <= idx end)
-      |> Enum.into(%{})
-
-    if state.mem_table do
-      :ets.select_delete(state.mem_table, [{{:"$1", :_, :_}, [{:"=<", :"$1", idx}], [true]}])
-    end
-
-    new_range = range_from_entries_or(new_entries, {idx, idx})
-
-    {last_idx, last_term} =
-      case Enum.max_by(new_entries, fn {i, _} -> i end, fn -> nil end) do
-        {i, {_, t, _}} -> {i, t}
-        nil -> {idx, snap_term}
-      end
-
-    uid = Map.get(state.cfg, :uid)
-
-    if uid != nil and state.wal_name != nil do
-      safe_truncate(state.wal_name, uid, idx)
-    end
-
-    new_state = %{
-      state
-      | current_snapshot: {idx, snap_term},
-        snapshot_state: mac_state,
-        entries: new_entries,
-        range: new_range,
-        last_term: last_term,
-        last_written_index_term: {last_idx, last_term},
-        next_index: max(idx, last_idx) + 1
-    }
-
-    {new_state, []}
-  end
-
-  defp range_from_entries_or(entries, fallback) do
-    if map_size(entries) == 0 do
-      fallback
-    else
-      keys = Map.keys(entries)
-      {Enum.min(keys), Enum.max(keys)}
-    end
-  end
-
-  defp safe_truncate(wal_name, uid, index) do
-    LogWal.truncate(wal_name, uid, index)
-  catch
-    _, _ -> :ok
-  end
-
-  @doc """
-  Promote a checkpoint to be the new recovery point.
-  """
-  @spec promote_checkpoint(RaftEx.Domain.Types.index(), t()) :: {t(), [term()]}
-  def promote_checkpoint(idx, state) do
-    # Update metadata
-    LogMeta.store_sync(state.meta_name, state.cfg.uid, :last_applied, idx)
-
-    {state, []}
-  end
-
-  # ---------------------------------------------------------------------------
-  # Tick and Maintenance
-  # ---------------------------------------------------------------------------
-
-  @doc """
-  Process a tick for log maintenance.
-  """
-  @spec tick(non_neg_integer(), t()) :: t()
   def tick(now, state), do: %{state | last_resend_time: now}
 
   @doc """
   Truncate the log, removing all entries starting from (and including) `from_index`.
   Used when a leader sends conflicting entries at a given index.
+  Returns `{:ok, state}` or a staged `{:error, {:wal_truncate, cause}}`
+  with the state unchanged when the WAL truncation fails.
   """
-  @spec truncate(RaftEx.Domain.Types.index(), t()) :: t()
+  @spec truncate(RaftEx.Domain.Types.index(), t()) :: {:ok, t()} | {:error, term()}
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   def truncate(from_index, %__MODULE__{entries: entries, range: range} = state) do
-    truncate_wal_from(state, from_index)
+    case truncate_wal_from(state, from_index) do
+      :ok ->
+        {new_entries, new_last} = truncate_entries(entries, range, from_index)
 
-    {new_entries, new_last} = truncate_entries(entries, range, from_index)
+        new_range =
+          case new_last do
+            nil -> nil
+            {idx, _, _} -> normalize_range(range, idx)
+          end
 
-    new_range =
-      case new_last do
-        nil -> nil
-        {idx, _, _} -> normalize_range(range, idx)
-      end
+        {new_last_index, new_last_term} = last_index_and_term(new_last)
 
-    {new_last_index, new_last_term} = last_index_and_term(new_last)
+        if state.mem_table do
+          :ets.select_delete(state.mem_table, [
+            {{:"$1", :_, :_}, [{:>=, :"$1", from_index}], [true]}
+          ])
+        end
 
-    if state.mem_table do
-      :ets.select_delete(state.mem_table, [
-        {{:"$1", :_, :_}, [{:>=, :"$1", from_index}], [true]}
-      ])
+        {:ok,
+         %{
+           state
+           | entries: new_entries,
+             range: new_range,
+             last_term: new_last_term,
+             last_written_index_term: {new_last_index, new_last_term},
+             next_index: if(new_last_index > 0, do: new_last_index + 1, else: from_index)
+         }}
+
+      {:error, _} = error ->
+        error
     end
-
-    %{
-      state
-      | entries: new_entries,
-        range: new_range,
-        last_term: new_last_term,
-        last_written_index_term: {new_last_index, new_last_term},
-        next_index: if(new_last_index > 0, do: new_last_index + 1, else: from_index)
-    }
   end
 
   defp truncate_entries(entries, range, from_index) do
@@ -953,13 +501,18 @@ defmodule RaftEx.Infra.Persistence.Log do
 
     if uid != nil and wal_name != nil do
       safe_truncate_from(wal_name, uid, from_index)
+    else
+      :ok
     end
   end
 
   defp safe_truncate_from(wal_name, uid, from_index) do
-    LogWal.truncate_from(wal_name, uid, from_index)
+    case LogWal.truncate_from(wal_name, uid, from_index) do
+      :ok -> :ok
+      {:error, _} = error -> Error.report_result(:wal_truncate, error)
+    end
   catch
-    _, _ -> :ok
+    kind, reason -> Error.report(:wal_truncate, {kind, reason})
   end
 
   @doc """
@@ -996,8 +549,8 @@ defmodule RaftEx.Infra.Persistence.Log do
           _ -> {:ok, apply_entries(new_entries, truncated)}
         end
 
-      {:error, reason} ->
-        {:error, reason}
+      {:error, _reason} = error ->
+        Error.report_result(:wal_truncate, error)
     end
   end
 
@@ -1078,88 +631,10 @@ defmodule RaftEx.Infra.Persistence.Log do
   rename, directory sync) so a crash can never leave a torn config file.
   """
   @spec write_config(map(), t()) :: :ok | {:error, term()}
-  def write_config(config, %__MODULE__{cfg: %{uid: uid} = cfg}) do
-    dir = server_data_dir(cfg.system_config.data_dir, uid)
-    write_config_to_dir(dir, config)
-  end
+  defdelegate write_config(config, state), to: Config
+  defdelegate write_config_to_dir(dir, config), to: Config
+  defdelegate read_config(state_or_dir), to: Config
 
-  @doc """
-  Atomically write a server configuration map into `dir/config`.
-  """
-  @spec write_config_to_dir(Path.t(), map()) :: :ok | {:error, term()}
-  def write_config_to_dir(dir, config) when is_binary(dir) and is_map(config) do
-    config_path = Path.join(dir, "config")
-    tmp_path = config_path <> ".tmp"
-    clean = Map.drop(config, [:parent, :counter, :has_changed, :system_config])
-    payload = :erlang.term_to_binary(clean)
-
-    with :ok <- File.mkdir_p(dir),
-         :ok <- Filesystem.write_file(tmp_path, payload, true),
-         :ok <- Filesystem.rename(tmp_path, config_path),
-         :ok <- sync_dir(config_path) do
-      :ok
-    else
-      {:error, _} = err -> err
-      other -> {:error, other}
-    end
-  end
-
-  defp sync_dir(file_path) do
-    dir = Path.dirname(file_path)
-
-    try do
-      case :file.open(dir, [:read, :binary, :raw]) do
-        {:ok, dir_fd} ->
-          result = :file.sync(dir_fd)
-          :file.close(dir_fd)
-          result
-
-        {:error, :eisdir} ->
-          :ok
-
-        {:error, reason} ->
-          {:error, reason}
-      end
-    catch
-      _, reason -> {:error, reason}
-    end
-  end
-
-  @doc """
-  Read the cluster configuration from disk.
-  """
-  @spec read_config(t() | Path.t()) :: {:ok, map()} | {:error, term()}
-  def read_config(%__MODULE__{cfg: %{uid: uid, system_config: %{data_dir: dd}}}),
-    do: read_config(server_data_dir(dd, uid))
-
-  def read_config(dir) do
-    path = Path.join(dir, "config")
-
-    case File.read(path) do
-      {:ok, contents} ->
-        # Try binary term first, then fall back to eval_string for backwards compatibility
-        try do
-          term = :erlang.binary_to_term(contents)
-          {:ok, term}
-        rescue
-          _ ->
-            try do
-              {term, _} = Code.eval_string(contents)
-              {:ok, term}
-            rescue
-              err -> {:error, err}
-            end
-        end
-
-      err ->
-        err
-    end
-  end
-
-  @doc """
-  Delete all log data (used for cleanup).
-  """
-  @spec delete_everything(t()) :: :ok
   def delete_everything(%__MODULE__{cfg: %{uid: uid}} = state) do
     close(state)
     dir = server_data_dir(state.data_dir, uid)
@@ -1178,78 +653,10 @@ defmodule RaftEx.Infra.Persistence.Log do
   `{:error, reason}` (a gap in the retained range aborts without evicting).
   """
   @spec seal_oldest(t(), non_neg_integer()) :: {:ok, t()} | {:error, term()}
-  def seal_oldest(%__MODULE__{segment_writer: nil} = _log, _through_index) do
-    {:error, :no_segment_writer}
-  end
+  defdelegate seal_oldest(log, through_index), to: Snapshots
 
-  def seal_oldest(%__MODULE__{entries: entries} = log, through_index) do
-    oldest =
-      case Map.keys(entries) do
-        [] -> nil
-        keys -> Enum.min(keys)
-      end
+  defdelegate delete_segments_up_to(log, up_to_index), to: Snapshots
 
-    cond do
-      is_nil(oldest) or through_index < oldest ->
-        {:ok, log}
-
-      true ->
-        idxs = Enum.to_list(oldest..through_index//1)
-
-        if Enum.all?(idxs, &Map.has_key?(entries, &1)) do
-          to_seal = Enum.map(idxs, &Map.fetch!(entries, &1))
-
-          with :ok <- LogSegmentWriter.write(log.segment_writer, to_seal) do
-            {:ok, evict_range(log, oldest, through_index)}
-          end
-        else
-          {:error, {:gap_in_range, oldest, through_index}}
-        end
-    end
-  end
-
-  # Evict a sealed prefix from the in-memory window and mem table.
-  defp evict_range(%__MODULE__{entries: entries, mem_table: mem_table} = log, from, through) do
-    kept = Map.drop(entries, Enum.to_list(from..through//1))
-
-    if mem_table do
-      try do
-        Enum.each(from..through//1, &:ets.delete(mem_table, &1))
-      rescue
-        _ -> :ok
-      end
-    end
-
-    range =
-      case Map.keys(kept) do
-        [] -> log.range
-        keys -> {Enum.min(keys), Enum.max(keys)}
-      end
-
-    %{log | entries: kept, range: range}
-  end
-
-  @doc """
-  Delete segments at or below `up_to_index`, retaining partially covered
-  segments (13.5). No-op when segment storage is disabled.
-  """
-  @spec delete_segments_up_to(t(), non_neg_integer()) :: :ok | {:error, term()}
-  def delete_segments_up_to(%{segment_writer: nil}, _up_to_index), do: :ok
-
-  def delete_segments_up_to(%{segment_writer: seg}, up_to_index) do
-    try do
-      LogSegmentWriter.delete_up_to(seg, up_to_index)
-    rescue
-      _ -> :ok
-    catch
-      _, _ -> :ok
-    end
-  end
-
-  @doc """
-  Release resources (file handles, etc.).
-  """
-  @spec release_resources(non_neg_integer(), atom(), t()) :: t()
   def release_resources(_max_open, _access_pattern, state), do: state
 
   @doc """
@@ -1323,23 +730,4 @@ defmodule RaftEx.Infra.Persistence.Log do
 
   # Membership roles recorded in a snapshot, with voter uids preserved.
   # Anything else (legacy snapshots, malformed input) records no cluster.
-  defp storable_cluster(cluster) when is_map(cluster) do
-    Map.new(cluster, fn {id, peer} ->
-      {id, %{voter_status: peer_voter_status(peer)}}
-    end)
-  end
-
-  defp storable_cluster(_), do: %{}
-
-  defp peer_voter_status(%{voter_status: %{membership: m, uid: uid}})
-       when m in [:voter, :promotable, :non_voter] do
-    %{membership: m, uid: uid}
-  end
-
-  defp peer_voter_status(%{voter_status: %{membership: m}})
-       when m in [:voter, :promotable, :non_voter] do
-    %{membership: m, uid: nil}
-  end
-
-  defp peer_voter_status(_), do: %{membership: :voter, uid: nil}
 end

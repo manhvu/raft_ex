@@ -9,20 +9,21 @@ defmodule RaftEx.App.ServerRuntime do
 
   require Logger
 
+  alias RaftEx.App.ServerRuntime.Batching
+  alias RaftEx.App.ServerRuntime.Effects
+  alias RaftEx.App.ServerRuntime.SenderResolution
+  alias RaftEx.App.ServerRuntime.SnapshotSend
   alias RaftEx.Domain.LeakyIntegrator
   alias RaftEx.Domain.Server
   alias RaftEx.Domain.Server.Cluster
   alias RaftEx.Domain.Server.Election
   alias RaftEx.Domain.Utils
-  alias RaftEx.Infra.Network.Transport
+  alias RaftEx.Error
   alias RaftEx.Infra.Observability.Metrics
   alias RaftEx.Infra.Observability.Monitor
-  alias RaftEx.Infra.Persistence.LogMeta
   alias RaftEx.Infra.Persistence.LogSnapshot
-  alias RaftEx.Infra.Process.Worker
   alias RaftEx.Infra.Registry.Directory
 
-  @default_election_mult 5
   @tick_interval_ms 1_000
   @default_await_condition_timeout 30_000
   @install_snap_rpc_timeout 120_000
@@ -405,55 +406,29 @@ defmodule RaftEx.App.ServerRuntime do
         next_state(next_state, state, actions)
     end
     |> ensure_call_replied(evt_type, inner_msg)
+  catch
+    :throw, {:delete_and_terminate, ss, _effects} ->
+      # The domain defers application to an {:apply_committed, _} effect on
+      # follower-family states, so a committed cluster delete throws here
+      # instead of returning {:stop, ...} from handle_follower/2. Map it to
+      # the same clean stop (with data cleanup) as the leader path (D9).
+      {:stop, :normal, delete_server_data(%{state | server_state: ss})}
   end
 
   # Bounded pending-command queue (task 8.1). User commands are collected
   # and flushed as one batch (single WAL write); when the queue is full the
   # new command is rejected immediately with a backpressure error.
   defp enqueue_command(from, cmd, state) do
-    q = Map.get(state, :cmd_batch_queue, :queue.new())
-    max = Map.get(state.conf, :max_pending_commands, 1024)
-
-    if :queue.len(q) >= max do
-      # Direct reply (no marker): this path never goes through
-      # `handle_effects`, so there is nothing for `ensure_call_replied`
-      # to strip, and the caller already has its exactly-one reply.
-      :gen_statem.reply(from, {:error, :backpressure})
-      {:keep_state, state, []}
-    else
-      state = Map.put(state, :cmd_batch_queue, :queue.in(cmd, q))
-      {:keep_state, schedule_batch_flush(state), []}
-    end
+    Batching.enqueue_command(from, cmd, state)
   end
 
-  defp schedule_batch_flush(state) do
-    if Map.get(state, :batch_flush_scheduled?, false) do
-      state
-    else
-      linger = Map.get(state.conf, :command_batch_linger_ms, 0)
-      Process.send_after(self(), :flush_commands, linger)
-      Map.put(state, :batch_flush_scheduled?, true)
-    end
-  end
+  defp schedule_batch_flush(state),
+    do: Batching.schedule_batch_flush(state)
 
-  # Reply to every queued caller with an error (used when the server stops
-  # being leader with unflushed commands). Direct replies: the queue only
-  # exists on call paths that `ensure_call_replied/3` already passed, and
-  # `:stop` results cannot carry actions.
   defp drain_batch_queue(state, reason) do
-    q = Map.get(state, :cmd_batch_queue, :queue.new())
-
-    for cmd <- :queue.to_list(q) do
-      case cmd do
-        {_, %{from: from}, _, _} when from != nil -> :gen_statem.reply(from, {:error, reason})
-        _ -> :ok
-      end
-    end
-
-    :ok
+    Batching.drain_batch_queue(state, reason)
   end
 
-  # State: follower (partial)
   def follower(:enter, old_state, state0) do
     {state, actions0} = handle_enter(:follower, old_state, state0)
 
@@ -544,6 +519,13 @@ defmodule RaftEx.App.ServerRuntime do
         next_state(next_s, state, actions)
     end
     |> ensure_call_replied(evt_type, inner_msg)
+  catch
+    :throw, {:delete_and_terminate, ss, _effects} ->
+      # The domain defers application to an {:apply_committed, _} effect on
+      # follower-family states, so a committed cluster delete throws here
+      # instead of returning {:stop, ...} from handle_follower/2. Map it to
+      # the same clean stop (with data cleanup) as the leader path (D9).
+      {:stop, :normal, delete_server_data(%{state0 | server_state: ss})}
   end
 
   # State: pre_vote
@@ -632,6 +614,13 @@ defmodule RaftEx.App.ServerRuntime do
       end
       |> ensure_call_replied(evt_type, inner_msg)
     end
+  catch
+    :throw, {:delete_and_terminate, ss, _effects} ->
+      # The domain defers application to an {:apply_committed, _} effect on
+      # follower-family states, so a committed cluster delete throws here
+      # instead of returning {:stop, ...} from handle_follower/2. Map it to
+      # the same clean stop (with data cleanup) as the leader path (D9).
+      {:stop, :normal, delete_server_data(%{state0 | server_state: ss})}
   end
 
   # State: candidate
@@ -756,6 +745,13 @@ defmodule RaftEx.App.ServerRuntime do
       end
       |> ensure_call_replied(evt_type, inner_msg)
     end
+  catch
+    :throw, {:delete_and_terminate, ss, _effects} ->
+      # The domain defers application to an {:apply_committed, _} effect on
+      # follower-family states, so a committed cluster delete throws here
+      # instead of returning {:stop, ...} from handle_follower/2. Map it to
+      # the same clean stop (with data cleanup) as the leader path (D9).
+      {:stop, :normal, delete_server_data(%{state0 | server_state: ss})}
   end
 
   def receive_snapshot(:enter, _, state) do
@@ -811,6 +807,13 @@ defmodule RaftEx.App.ServerRuntime do
         next_state(next_s, abort_snapshot_transfer(state), actions)
     end
     |> ensure_call_replied(evt_type, inner_msg)
+  catch
+    :throw, {:delete_and_terminate, ss, _effects} ->
+      # The domain defers application to an {:apply_committed, _} effect on
+      # follower-family states, so a committed cluster delete throws here
+      # instead of returning {:stop, ...} from handle_follower/2. Map it to
+      # the same clean stop (with data cleanup) as the leader path (D9).
+      {:stop, :normal, delete_server_data(%{state0 | server_state: ss})}
   end
 
   # Discard an in-flight partial snapshot without touching any installed one.
@@ -857,7 +860,7 @@ defmodule RaftEx.App.ServerRuntime do
   end
 
   def await_condition({:call, from}, _msg, state) do
-    {:keep_state, state, [{:reply, from, {:error, :wal_down}}]}
+    {:keep_state, state, [{:reply, from, {:error, {:wal_append, :wal_down}}}]}
   end
 
   def await_condition(_evt_type, _msg, state) do
@@ -955,14 +958,9 @@ defmodule RaftEx.App.ServerRuntime do
     Logger.debug("ra_server_proc: terminating with #{inspect(reason)}")
 
     # Best-effort final apply-progress sync so the next start replays less.
-    # The meta store may already be gone during system shutdown.
-    try do
-      Server.persist_last_applied!(ss)
-    rescue
-      _ -> :ok
-    catch
-      _, _ -> :ok
-    end
+    # The meta store may already be gone during system shutdown; failures
+    # are logged/counted by stage, never fatal to termination.
+    _ = Error.attempt_best_effort(:meta_store, fn -> Server.persist_last_applied!(ss) end)
 
     :ok
   end
@@ -974,22 +972,10 @@ defmodule RaftEx.App.ServerRuntime do
 
   # ---- private helpers -----------------------------------------------
 
-  defp snapshot_send_timeout(%{conf: conf}, peer_id) do
-    timeout = Map.get(conf, :snapshot_send_timeout_ms, 30_000)
-    {:state_timeout, timeout, {:snapshot_send_timeout, peer_id}}
+  defp reset_snapshot_timer(state, actions) do
+    SnapshotSend.reset_snapshot_timer(state, actions)
   end
 
-  defp reset_snapshot_timer(%{conf: conf} = state, actions) do
-    timeout = Map.get(conf, :snapshot_transfer_timeout_ms, 30_000)
-    {state, [{:state_timeout, timeout, :snapshot_transfer_timeout} | actions]}
-  end
-
-  # Guarantees every synchronous caller gets exactly one reply. Direct
-  # `:gen_statem.reply/2` sends leave a `{:replied, from}` marker in the
-  # accumulator (stripped before returning to `gen_statem`); a deferred
-  # consistent query or aux command legitimately answers later, so those are
-  # exempt. Anything else that produced no reply would hang the caller until
-  # its own timeout, so fail it fast here instead.
   defp ensure_call_replied(result, {:call, from}, inner_msg) do
     case result do
       {kind, state, actions} when kind in [:keep_state, :next_state] ->
@@ -1090,9 +1076,13 @@ defmodule RaftEx.App.ServerRuntime do
       try do
         Server.id(new_ss)
       rescue
-        _ -> nil
+        exception ->
+          _ = Error.report(:internal, exception)
+          nil
       catch
-        _, _ -> nil
+        kind, reason ->
+          _ = Error.report(:internal, {kind, reason})
+          nil
       end
 
     new_voted = Map.get(new_ss, :voted_for)
@@ -1374,7 +1364,10 @@ defmodule RaftEx.App.ServerRuntime do
       try do
         Map.get(ss.log, :data_dir)
       rescue
-        _ -> nil
+        _ ->
+          # Best-effort cleanup probe: a malformed log state simply means
+          # there is no on-disk directory to remove.
+          nil
       catch
         _, _ -> nil
       end
@@ -1389,13 +1382,12 @@ defmodule RaftEx.App.ServerRuntime do
       end
     end
 
-    try do
-      RaftEx.Leaderboard.forget_leader({Utils.ra_server_id_to_local_name(Server.id(ss)), node()})
-    rescue
-      _ -> :ok
-    catch
-      _, _ -> :ok
-    end
+    _ =
+      Error.attempt_best_effort(:internal, fn ->
+        RaftEx.Leaderboard.forget_leader(
+          {Utils.ra_server_id_to_local_name(Server.id(ss)), node()}
+        )
+      end)
 
     state
   end
@@ -1517,452 +1509,26 @@ defmodule RaftEx.App.ServerRuntime do
     set_election_timeout(state, actions)
   end
 
-  defp set_election_timeout(%{conf: conf} = state, actions) do
-    action = election_timeout_action(:short, conf)
-    {%{state | election_timeout_set: true}, [action | actions]}
-  end
+  defp set_election_timeout(state, actions),
+    do: Effects.set_election_timeout(state, actions)
 
   defp handle_effects(raft_state, effects, evt_type, state, actions \\ []) do
-    Enum.reduce(effects, {state, actions}, fn
-      effs, {s, a} when is_list(effs) ->
-        handle_effects(raft_state, effs, evt_type, s, a)
-
-      eff, {s, a} ->
-        handle_effect(raft_state, eff, evt_type, s, a)
-    end)
-    |> then(fn {s, a} -> {s, Enum.reverse(a)} end)
-  end
-
-  defp handle_effect(_, {:next_event, evt}, evt_type, state, actions) do
-    {state, [{:next_event, evt_type, evt} | actions]}
-  end
-
-  defp handle_effect(_, {:next_event, _, _} = next, _, state, actions) do
-    {state, [next | actions]}
-  end
-
-  # Replies are sent synchronously (a plain `:gen_statem.reply/2`) so they
-  # are delivered even on paths that cannot return gen_statem actions (such
-  # as `{:stop, ...}`). Each send records a `{:replied, from}` marker so
-  # `ensure_call_replied/3` can tell a replied call from a dropped one; the
-  # markers are stripped before anything is returned to `gen_statem`.
-  defp handle_effect(:leader, {:reply, from, reply}, _, state, actions) do
-    :gen_statem.reply(from, reply)
-    {state, [{:replied, from} | actions]}
-  end
-
-  defp handle_effect(_, {:reply, reply}, {:call, from}, state, actions) do
-    :gen_statem.reply(from, reply)
-    {state, [{:replied, from} | actions]}
-  end
-
-  # Replies routed to a non-default replier (`reply_from: :local` or
-  # `{:member, id}`): answer the waiting caller and identify who replied.
-  # The effect carries the same single-wrapped payload as a plain reply;
-  # unwrap it once so the caller sees exactly one `wrap_reply` layer.
-  defp handle_effect(_, {:reply, from, {:wrap_reply, reply}, replier}, _, state, actions) do
-    :gen_statem.reply(from, {:wrap_reply, reply, replier})
-    {state, [{:replied, from} | actions]}
-  end
-
-  defp handle_effect(_, {:reply, from, {:wrap_reply, _} = wrapped}, _, state, actions) do
-    :gen_statem.reply(from, wrapped)
-    {state, [{:replied, from} | actions]}
-  end
-
-  defp handle_effect(_, {:reply, from, reply}, _, state, actions) do
-    :gen_statem.reply(from, {:wrap_reply, reply})
-    {state, [{:replied, from} | actions]}
-  end
-
-  # Pipeline notifications: exactly one message per correlation id.
-  defp handle_effect(_, {:notify, notifys}, _, state, actions) when is_map(notifys) do
-    Enum.each(notifys, fn {pid, corrs} ->
-      Enum.each(List.wrap(corrs), fn {corr, reply} ->
-        send(pid, {:pipeline_notify, corr, reply})
-      end)
-    end)
-
-    {state, actions}
-  end
-
-  defp handle_effect(_, {:aux, cmd}, evt_type, %{server_state: ss0} = state0, actions0) do
-    {_, ss, effects} = Server.handle_aux(:follower, :cast, cmd, ss0)
-    {state, actions} = handle_effects(:follower, effects, evt_type, %{state0 | server_state: ss})
-    {state, actions0 ++ actions}
-  end
-
-  defp handle_effect(_, :garbage_collection, _, state, actions) do
-    :erlang.garbage_collect()
-    {state, actions}
-  end
-
-  defp handle_effect(
-         :leader,
-         {:release_cursor, idx, mac_state},
-         evt_type,
-         %{server_state: ss0} = state0,
-         actions0
-       ) do
-    {ss, effects} = Server.update_release_cursor(idx, mac_state, %{}, ss0)
-    handle_effects(:leader, effects, evt_type, %{state0 | server_state: ss}, actions0)
-  end
-
-  defp handle_effect(
-         _,
-         {:bg_work, fun_or_mfa, err_fun},
-         _,
-         %{conf: %{worker_pid: wp}} = state,
-         actions
-       ) do
-    if wp, do: Worker.queue_work(wp, fun_or_mfa, err_fun)
-    {state, actions}
-  end
-
-  defp handle_effect(
-         :leader,
-         {:send_snapshot, peer_id, {snap_state, leader_id, term}},
-         _evt_type,
-         state0,
-         actions
-       ) do
-    sends = Map.get(state0, :snapshot_sends, %{})
-
-    case Map.fetch(sends, peer_id) do
-      {:ok, send_state} ->
-        send_next_snapshot_chunk(peer_id, send_state, state0, actions)
-
-      :error ->
-        snap_dir = snapshot_dir(state0)
-
-        case LogSnapshot.begin_read(snap_dir, %{
-               can_accept_full_file: false
-             }) do
-          {:ok, meta, read_state} ->
-            send_state = %{
-              meta: meta,
-              read_state: read_state,
-              offset: 0,
-              snap_state: snap_state,
-              leader_id: leader_id,
-              term: term
-            }
-
-            state =
-              state0
-              |> Map.put(:snapshot_sends, Map.put(sends, peer_id, send_state))
-
-            state = update_peer_status(state, peer_id, {:sending_snapshot, self(), 0})
-
-            {state, actions} =
-              send_next_snapshot_chunk(peer_id, send_state, state, actions)
-
-            {state, [snapshot_send_timeout(state, peer_id) | actions]}
-
-          _err ->
-            {state0, actions}
-        end
-    end
-  end
-
-  defp handle_effect(:leader, {:clear_snapshot_send, peer_id}, _, state0, actions) do
-    sends = Map.delete(Map.get(state0, :snapshot_sends, %{}), peer_id)
-    state = Map.put(state0, :snapshot_sends, sends)
-    state = update_peer_status(state, peer_id, :normal)
-    {state, actions}
-  end
-
-  defp handle_effect(
-         _s,
-         {:send_rpc, peer_id, rpc},
-         _evt_type,
-         %{election_context: %{state: election_state}} = state,
-         actions
-       )
-       when election_state in [:pre_vote, :candidate] do
-    # Track peer for election reply correlation
-    send_rpc_with_tracking(peer_id, rpc, state)
-    {state, actions}
-  end
-
-  # AppendEntries sends are optimistic: the peer's next_index advances when
-  # the RPC is built. If the send itself fails (partitioned or not-yet-up
-  # peer), roll the peer back to the RPC's prev index so the next tick or
-  # ack-triggered pass retries from a valid position instead of stranding
-  # the peer ahead with nothing in flight.
-  defp handle_effect(
-         _,
-         {:send_rpc, to, %RaftEx.Domain.Types.AppendEntriesRpc{prev_log_index: prev} = rpc},
-         _,
-         state,
-         actions
-       ) do
-    case send_rpc(to, rpc, state) do
-      :ok ->
-        {state, actions}
-
-      {:error, _} ->
-        {rollback_peer_next_index(state, to, prev), actions}
-    end
-  end
-
-  defp handle_effect(_, {:send_rpc, to, rpc}, _, state, actions) do
-    send_rpc(to, rpc, state)
-    {state, actions}
-  end
-
-  defp handle_effect(
-         raft_state,
-         {:apply_committed, idx},
-         evt_type,
-         %{server_state: ss0} = state,
-         actions
-       ) do
-    {ss, effects} = Server.apply_committed(idx, ss0)
-
-    # Checkpoint the applied index immediately: a client may observe the
-    # state machine change in the same tick the server is stopped, leaving no
-    # subsequent message to trigger the lazy persistence in handle_leader.
-    ss = Server.persist_last_applied(ss)
-
-    handle_effects(raft_state, effects, evt_type, %{state | server_state: ss}, actions)
-  end
-
-  defp handle_effect(_, {:broadcast_commit, idx}, _, %{server_state: ss} = state, actions) do
-    leader = ss.cfg.id
-
-    for peer <- Map.keys(ss.cluster) -- [leader] do
-      send_rpc(
-        peer,
-        %RaftEx.Domain.Types.HeartbeatRpc{
-          leader_id: leader,
-          term: ss.current_term,
-          query_index: 0,
-          commit_index: idx
-        },
-        state
-      )
-    end
-
-    {state, actions}
-  end
-
-  defp handle_effect(_, {:store_meta, key, value}, _, %{server_state: ss} = state, actions) do
-    meta_name = Server.system_config(ss) |> meta_name_from_sc()
-    uid = Server.uid(ss)
-
-    result =
-      try do
-        LogMeta.store_sync(meta_name, uid, key, value)
-      catch
-        _, reason -> {:error, reason}
-      end
-
-    case result do
-      :ok ->
-        :ok
-
-      {:error, reason} ->
-        Logger.error("RaftEx.ServerRuntime: store_meta #{key} failed: #{inspect(reason)}")
-    end
-
-    {state, actions}
-  end
-
-  defp handle_effect(_, {:update_term, term}, _, %{server_state: ss} = state, actions) do
-    meta_name =
-      case ss do
-        %{cfg: %{system_config: sc}} -> meta_name_from_sc(sc)
-        _ -> nil
-      end
-
-    uid =
-      case ss do
-        %{cfg: %{uid: u}} when is_binary(u) -> u
-        _ -> nil
-      end
-
-    if is_atom(meta_name) and is_binary(uid) do
-      try do
-        LogMeta.store_sync(meta_name, uid, :current_term, term)
-      catch
-        _, _ -> :ok
-      end
-
-      try do
-        LogMeta.store_sync(meta_name, uid, :voted_for, nil)
-      catch
-        _, _ -> :ok
-      end
-    end
-
-    new_ss =
-      ss
-      |> Map.put(:current_term, term)
-      |> Map.put(:voted_for, nil)
-      |> Map.put(:leader_id, nil)
-      |> Map.put(:transfer_leadership, nil)
-
-    {%{state | server_state: new_ss}, actions}
-  end
-
-  defp handle_effect(_, {:become, role}, _, state, actions)
-       when role in [:follower, :candidate, :leader, :pre_vote] do
-    {Map.put(state, :pending_become, role), actions}
-  end
-
-  defp handle_effect(_, {:reset_election_timeout}, _, state, actions) do
-    set_election_timeout(state, actions)
-  end
-
-  defp handle_effect(_, {:transfer_leadership_timeout, _target}, _, state, actions) do
-    {state, [{:state_timeout, 1_000, :clear_transfer_leadership} | actions]}
-  end
-
-  defp handle_effect(_, _, _, state, actions), do: {state, actions}
-
-  # Roll a peer's next_index back to a confirmed-sent position after a
-  # failed AppendEntries send, so the next tick or ack-triggered pass
-  # retries from valid state instead of stranding the peer.
-  defp rollback_peer_next_index(%{server_state: ss} = state, peer_id, prev_idx) do
-    if is_map(ss.cluster) and Map.has_key?(ss.cluster, peer_id) do
-      peer = Map.get(ss.cluster, peer_id)
-      current_ni = Map.get(peer, :next_index, prev_idx + 1)
-      ni = min(current_ni, prev_idx + 1)
-
-      in_flight =
-        case Map.get(peer, :in_flight, :queue.new()) do
-          q when is_tuple(q) ->
-            :queue.filter(fn {p, _l} -> p <= prev_idx end, q)
-
-          list when is_list(list) ->
-            :queue.from_list(Enum.filter(list, fn {p, _l} -> p <= prev_idx end))
-
-          _ ->
-            :queue.new()
-        end
-
-      new_ss = %{
-        ss
-        | cluster:
-            Cluster.update_peer(
-              peer_id,
-              %{next_index: max(ni, 1), in_flight: in_flight},
-              ss.cluster
-            )
-      }
-
-      %{state | server_state: new_ss}
-    else
-      state
-    end
+    Effects.handle_effects(raft_state, effects, evt_type, state, actions)
   end
 
   defp send_next_snapshot_chunk(peer_id, send_state, state0, actions) do
-    chunk_size = Map.get(state0.conf, :snapshot_chunk_size, 65_536)
-    snap_dir = snapshot_dir(state0)
-
-    case LogSnapshot.read_chunk(
-           send_state.read_state,
-           chunk_size,
-           snap_dir
-         ) do
-      {:ok, data, :last} ->
-        Metrics.inc(:snapshot_chunks_sent)
-        chunk_state = if send_state.offset == 0, do: :full, else: :last
-        payload = if chunk_state == :full, do: send_state.snap_state, else: data
-
-        rpc = %RaftEx.Domain.Types.InstallSnapshotRpc{
-          term: send_state.term,
-          leader_id: send_state.leader_id,
-          meta: send_state.meta,
-          chunk_state: chunk_state,
-          data: payload
-        }
-
-        send_snapshot_rpc(peer_id, rpc, state0)
-
-        sends = Map.delete(Map.get(state0, :snapshot_sends, %{}), peer_id)
-        state = Map.put(state0, :snapshot_sends, sends)
-        state = update_peer_status(state, peer_id, :normal)
-        {state, actions}
-
-      {:ok, data, {:next, new_read_state}} ->
-        Metrics.inc(:snapshot_chunks_sent)
-        chunk_state = if send_state.offset == 0, do: :first, else: :middle
-
-        rpc = %RaftEx.Domain.Types.InstallSnapshotRpc{
-          term: send_state.term,
-          leader_id: send_state.leader_id,
-          meta: send_state.meta,
-          chunk_state: chunk_state,
-          data: data
-        }
-
-        send_snapshot_rpc(peer_id, rpc, state0)
-
-        new_read_state =
-          case send_state.read_state do
-            {crc, _} when is_integer(crc) -> {crc, new_read_state}
-            _ -> new_read_state
-          end
-
-        new_send_state = %{
-          send_state
-          | read_state: new_read_state,
-            offset: send_state.offset + chunk_size
-        }
-
-        sends = Map.put(Map.get(state0, :snapshot_sends, %{}), peer_id, new_send_state)
-        state = Map.put(state0, :snapshot_sends, sends)
-        {state, [{:next_event, :info, {:send_snapshot_chunk, peer_id}} | actions]}
-
-      {:error, _reason} ->
-        sends = Map.delete(Map.get(state0, :snapshot_sends, %{}), peer_id)
-        state = Map.put(state0, :snapshot_sends, sends)
-        state = update_peer_status(state, peer_id, :normal)
-        {state, actions}
-    end
-  end
-
-  defp send_snapshot_rpc({name, node} = _peer_id, rpc, state)
-       when node == node() do
-    sender = id(state)
-
-    case Process.whereis(name) do
-      nil -> :ok
-      pid -> :gen_statem.cast(pid, {self(), {:rpc, sender, rpc}})
-    end
-  end
-
-  defp send_snapshot_rpc(peer_id, rpc, state) do
-    Transport.send_rpc(peer_id, rpc, sender: id(state))
-  end
-
-  defp snapshot_dir(%{server_state: %{log: %{data_dir: dir}}}) when is_binary(dir) do
-    Path.join(dir, "snapshot")
-  end
-
-  defp snapshot_dir(_state) do
-    Path.join(System.tmp_dir!(), "raft_ex_snapshot")
+    SnapshotSend.send_next_snapshot_chunk(
+      peer_id,
+      send_state,
+      state0,
+      actions
+    )
   end
 
   defp update_peer_status(state, peer_id, status) do
-    ss = state.server_state
-
-    if is_map(ss.cluster) and Map.has_key?(ss.cluster, peer_id) do
-      new_ss = %{ss | cluster: Cluster.update_peer(peer_id, %{status: status}, ss.cluster)}
-      %{state | server_state: new_ss}
-    else
-      state
-    end
+    SnapshotSend.update_peer_status(state, peer_id, status)
   end
 
-  # Network topology events (10.6). A node-down marks that node's peers
-  # suspect so no AppendEntries/heartbeat is wasted on them and the leader
-  # keeps serving reachable peers; a node-up restores them and schedules an
-  # immediate reconciliation pass. Suspects also age out via the tick reap
-  # below in case a node-up event is missed.
   defp handle_network_event(_raft_state, :nodedown, node, state) do
     since = System.monotonic_time(:millisecond)
     {:keep_state, mark_node_peers(state, node, {:suspect, since}), []}
@@ -2026,54 +1592,6 @@ defmodule RaftEx.App.ServerRuntime do
     end
   end
 
-  defp meta_name_from_sc(%{names: %{log_meta: name}}), do: name
-  defp meta_name_from_sc(sc), do: Server.meta_name(sc)
-
-  defp send_rpc({name, node} = to, msg, state) do
-    incr_counter(state.conf, :rpcs_sent, 1)
-    sender = id(state)
-
-    if node == node() do
-      case Process.whereis(name) do
-        nil -> :ok
-        pid -> :gen_statem.cast(pid, {self(), {:rpc, sender, msg}})
-      end
-    else
-      Transport.send_rpc(to, msg, sender: sender)
-    end
-  end
-
-  defp send_rpc_with_tracking(peer_id, rpc, state) do
-    incr_counter(state.conf, :rpcs_sent, 1)
-    {name, node} = peer_id
-    sender = id(state)
-
-    if node == node() do
-      case Process.whereis(name) do
-        nil ->
-          :ok
-
-        pid ->
-          # Track this peer for reply correlation
-          Process.put({:election_peer, pid}, peer_id)
-          :gen_statem.cast(pid, {self(), {:rpc, sender, rpc}})
-      end
-    else
-      Transport.send_rpc(peer_id, rpc, sender: sender)
-    end
-  end
-
-  defp election_timeout_action(:short, conf) do
-    bt = Map.get(conf, :broadcast_time, 100)
-    min_t = Map.get(conf, :election_timeout_min, bt)
-    max_t = Map.get(conf, :election_timeout_max, bt * @default_election_mult)
-
-    lo = min(min_t, max_t)
-    hi = max(min_t, max_t)
-    t = lo + :rand.uniform(max(hi - lo, 1))
-    {:state_timeout, t, :election_timeout}
-  end
-
   defp next_state(:leader, state, actions) do
     pending = Map.get(state, :pending_commands, [])
     next_events = Enum.map(pending, fn {f, cmd} -> {:next_event, {:call, f}, cmd} end)
@@ -2130,107 +1648,16 @@ defmodule RaftEx.App.ServerRuntime do
   defp do_state_query(spec, %{server_state: ss}), do: Server.state_query(spec, ss)
   defp id(%{server_state: ss}), do: Server.id(ss)
   defp record_cluster_change(_state), do: :ok
-  defp incr_counter(_, _, _), do: :ok
   # Peel transport envelopes, returning `{sender_id_or_nil, payload}`.
   # The `{:rpc, sender, ...}` envelope carries the sender's server id so it
   # can be resolved locally without a remote `:erpc` lookup (10.3).
-  defp peel_envelope({:rpc, sender, msg})
-       when is_tuple(sender) and tuple_size(sender) == 2,
-       do: {sender, peel_envelope_payload(msg)}
+  defp unwrap_from(msg), do: SenderResolution.unwrap_from(msg)
 
-  defp peel_envelope({:rpc, msg}), do: {nil, peel_envelope_payload(msg)}
-  defp peel_envelope({:gen_cast, msg}), do: peel_envelope(msg)
-  defp peel_envelope(msg), do: {nil, msg}
-
-  defp peel_envelope_payload({:gen_cast, msg}), do: peel_envelope_payload(msg)
-  defp peel_envelope_payload(msg), do: msg
-
-  defp unwrap_from({from, msg}) when is_pid(from) do
-    {sender, inner} = peel_envelope(msg)
-    {sender || from, inner}
-  end
-
-  defp unwrap_from(msg) do
-    peel_envelope(msg)
-  end
-
-  # Resolve a sender reference to a server id: envelope ids pass through,
-  # pids go through the local cache (falling back to a lookup), and anything
-  # else falls back to the RPC payload's own leader/candidate id (10.4).
-  # Returns `nil` when the sender cannot be identified at all.
   defp resolve_sender(sender, inner_msg) do
-    case sender do
-      {name, node} when is_atom(name) and is_atom(node) -> sender
-      pid when is_pid(pid) -> pid_to_server_id(pid)
-      _ -> nil
-    end || sender_id_from_payload(inner_msg)
+    SenderResolution.resolve_sender(sender, inner_msg)
   end
 
-  defp sender_id_from_payload(%{leader_id: {name, node}})
-       when is_atom(name) and is_atom(node),
-       do: {name, node}
-
-  defp sender_id_from_payload(%{candidate_id: {name, node}})
-       when is_atom(name) and is_atom(node),
-       do: {name, node}
-
-  defp sender_id_from_payload(_), do: nil
-
-  defp pid_to_server_id(pid) do
-    pid_node = node(pid)
-
-    case pid_cache_lookup(pid) do
-      nil -> pid_to_server_id_uncached(pid, pid_node)
-      id -> id
-    end
-  end
-
-  # Local pid → server-id cache (10.4): registered names are stable per
-  # server, so a cached mapping stays valid for the process lifetime.
-  defp pid_cache_lookup(pid) do
-    case :ets.lookup(:ra_pid_to_server_id, pid) do
-      [{_, id}] -> id
-      [] -> nil
-    end
-  rescue
-    _ -> nil
-  catch
-    _, _ -> nil
-  end
-
-  defp pid_cache_store(pid, {name, node} = id)
-       when is_atom(name) and is_atom(node) do
-    try do
-      :ets.insert(:ra_pid_to_server_id, {pid, id})
-    rescue
-      _ -> :ok
-    catch
-      _, _ -> :ok
-    end
-
-    id
-  end
-
-  defp pid_cache_store(_pid, _), do: nil
-
-  defp pid_to_server_id_uncached(pid, pid_node) do
-    info =
-      if pid_node == node() do
-        Process.info(pid, :registered_name)
-      else
-        try do
-          :erpc.call(pid_node, Process, :info, [pid, :registered_name], 2_000)
-        catch
-          _, _ -> nil
-        end
-      end
-
-    case info do
-      {:registered_name, name} when is_atom(name) -> pid_cache_store(pid, {name, pid_node})
-      [{:registered_name, name}] when is_atom(name) -> pid_cache_store(pid, {name, pid_node})
-      _ -> nil
-    end
-  end
+  defp pid_to_server_id(pid), do: SenderResolution.pid_to_server_id(pid)
 
   defp set_tick_timer(%{conf: %{tick_timeout: tick_timeout}}, actions) do
     [{{:timeout, :tick}, tick_timeout, :tick_timeout} | actions]

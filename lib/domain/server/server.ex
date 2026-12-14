@@ -33,9 +33,14 @@ defmodule RaftEx.Domain.Server do
 
   require Logger
 
-  alias RaftEx.Domain.{Conn, Invariant, Machine, Pipeline, Types}
+  alias RaftEx.Domain.Server.Accessors
+  alias RaftEx.Domain.Server.Apply
+  alias RaftEx.Domain.Server.Commit
+  alias RaftEx.Domain.Server.Queries
   alias RaftEx.Domain.Server.{Cluster, Config, Effects, Election, RpcHandler}
   alias RaftEx.Domain.Utils
+  alias RaftEx.Domain.{Conn, Invariant, Machine, Pipeline, Types}
+  alias RaftEx.Error
   alias RaftEx.Infra.Observability.{Counters, Metrics}
   alias RaftEx.Infra.Persistence.{Log, LogMeta}
 
@@ -198,7 +203,7 @@ defmodule RaftEx.Domain.Server do
     )
 
     {%{log: log1} = state2, _} =
-      apply_committed_entries(commit_index, state1, [])
+      Apply.apply_committed_entries(commit_index, state1, [])
 
     # Scan entries above commit_index for cluster-change entries already in log.
     from_scan = commit_index + 1
@@ -298,6 +303,21 @@ defmodule RaftEx.Domain.Server do
 
               {:await_condition, Map.put(state, :condition, condition), halted_effects ++ effects}
 
+            {:error, {:wal_append, :wal_down}} ->
+              condition = %{predicate_fun: &wal_down_condition/2, transition_to: :leader}
+
+              {:await_condition, Map.put(state, :condition, condition), halted_effects ++ effects}
+
+            {:error, {:wal_append, {:exit, _cause}}} ->
+              condition = %{predicate_fun: &wal_down_condition/2, transition_to: :leader}
+
+              {:await_condition, Map.put(state, :condition, condition), halted_effects ++ effects}
+
+            {:error, {:wal_append, exception}} when is_struct(exception) ->
+              condition = %{predicate_fun: &wal_down_condition/2, transition_to: :leader}
+
+              {:await_condition, Map.put(state, :condition, condition), halted_effects ++ effects}
+
             {:error, _} ->
               {:leader, state, halted_effects ++ effects}
           end
@@ -373,8 +393,24 @@ defmodule RaftEx.Domain.Server do
           effects = Effects.append_error_reply(cmd, :wal_down, effects0)
           {:await_condition, Map.put(state, :condition, condition), effects}
 
+        {:not_appended, {:wal_append, :wal_down} = reason, state, effects0} ->
+          condition = %{predicate_fun: &wal_down_condition/2, transition_to: :leader}
+          effects = Effects.append_error_reply(cmd, reason, effects0)
+          {:await_condition, Map.put(state, :condition, condition), effects}
+
+        {:not_appended, {:wal_append, {:exit, _cause}} = reason, state, effects0} ->
+          condition = %{predicate_fun: &wal_down_condition/2, transition_to: :leader}
+          effects = Effects.append_error_reply(cmd, reason, effects0)
+          {:await_condition, Map.put(state, :condition, condition), effects}
+
+        {:not_appended, {:wal_append, exception} = reason, state, effects0}
+        when is_struct(exception) ->
+          condition = %{predicate_fun: &wal_down_condition/2, transition_to: :leader}
+          effects = Effects.append_error_reply(cmd, reason, effects0)
+          {:await_condition, Map.put(state, :condition, condition), effects}
+
         {:not_appended, reason, state, effects0} ->
-          Logger.warning("#{state.cfg.log_id} command NOT appended: #{reason}")
+          Logger.warning("#{state.cfg.log_id} command NOT appended: #{inspect(reason)}")
           {:leader, state, Effects.append_error_reply(cmd, reason, effects0)}
       end
     end
@@ -782,9 +818,15 @@ defmodule RaftEx.Domain.Server do
     try do
       get_membership(state) == :voter
     rescue
-      _ -> true
+      exception ->
+        # Fail closed: a membership lookup failure must not let a
+        # non-voter campaign by default.
+        _ = Error.report(:membership, exception)
+        false
     catch
-      _, _ -> true
+      kind, reason ->
+        _ = Error.report(:membership, {kind, reason})
+        false
     end
   end
 
@@ -927,77 +969,38 @@ defmodule RaftEx.Domain.Server do
   end
 
   # ---------------------------------------------------------------------------
-  # Public state accessors
+  # Public state accessors (delegates to RaftEx.Domain.Server.Accessors)
   # ---------------------------------------------------------------------------
 
-  def id(%{cfg: %Config{id: id}}), do: id
-  def uid(%{cfg: %Config{uid: uid}}), do: uid
-  def log_id(%{cfg: %Config{log_id: log_id}}), do: log_id
-  def system_config(%{cfg: %Config{system_config: sc}}), do: sc
-  def leader_id(state), do: Map.get(state, :leader_id)
-  def clear_leader_id(state), do: Map.put(state, :leader_id, nil)
-  def current_term(%{current_term: ct}), do: ct
-  def machine_version(%{cfg: %Config{machine_version: mv}}), do: mv
-  def machine(%{cfg: %Config{machine: m}}), do: m
+  defdelegate id(state), to: Accessors
+  defdelegate uid(state), to: Accessors
+  defdelegate log_id(state), to: Accessors
+  defdelegate system_config(state), to: Accessors
+  defdelegate leader_id(state), to: Accessors
+  defdelegate clear_leader_id(state), to: Accessors
+  defdelegate current_term(state), to: Accessors
+  defdelegate machine_version(state), to: Accessors
+  defdelegate machine(state), to: Accessors
+  defdelegate new?(state), to: Accessors
+  defdelegate fully_persisted?(state), to: Accessors
+  defdelegate get_membership(state), to: Accessors
+  defdelegate peers(state), to: Accessors
 
-  def new?(%{log: log}), do: Log.next_index(log) == 1
-  def fully_persisted?(%{log: log}), do: Log.last_written(log) == Log.last_index_term(log)
-
-  def get_membership(%{cfg: %Config{id: id, uid: uid}, cluster: cluster} = state) do
-    Cluster.get_membership(cluster, id, uid, Map.get(state, :membership, :voter))
+  def get_membership(cluster, state) when is_map(cluster) do
+    Accessors.get_membership(cluster, state)
   end
 
-  def get_membership(cluster, %{cfg: %Config{id: id, uid: uid}} = state) when is_map(cluster) do
-    Cluster.get_membership(cluster, id, uid, Map.get(state, :membership, :voter))
+  def update_peer(peer_id, update, state) when is_map(update) do
+    Accessors.update_peer(peer_id, update, state)
   end
-
-  def peers(%{cfg: %Config{id: id}, cluster: cluster}),
-    do: Cluster.peers(id, cluster)
-
-  def update_peer(peer_id, update, %{cluster: cluster} = state) when is_map(update),
-    do: %{state | cluster: Cluster.update_peer(peer_id, update, cluster)}
 
   # ---------------------------------------------------------------------------
-  # State queries (used by ServerProc for call replies)
+  # State queries (delegates to RaftEx.Domain.Server.Queries)
   # ---------------------------------------------------------------------------
 
-  def state_query(:members, %{cluster: c}), do: Map.keys(c)
-  def state_query(:members_info, %{cluster: c}), do: c
-  def state_query(:leader, state), do: Map.get(state, :leader_id)
-  def state_query(:machine, %{machine_state: ms}), do: ms
-  def state_query(:last_applied, state), do: Map.get(state, :last_applied)
-
-  def state_query(:initial_members, %{cluster: c} = state),
-    do: Map.get(state, :initial_members, Map.keys(c))
-
-  def state_query(:overview, state), do: overview(state)
-  def state_query(_, state), do: state
-
-  def overview(state) do
-    Map.take(state, [
-      :current_term,
-      :commit_index,
-      :last_applied,
-      :cluster,
-      :leader_id,
-      :voted_for,
-      :membership
-    ])
-  end
-
-  def machine_query(query_fun, %{
-        cfg: %Config{
-          effective_machine_module: mac_mod,
-          effective_machine_version: mac_ver
-        },
-        machine_state: mac_state,
-        last_applied: last,
-        current_term: term
-      }) do
-    ctx = %{index: last, term: term, machine_version: mac_ver}
-    result = Machine.query(mac_mod, query_fun, mac_state, ctx)
-    {{last, term}, result}
-  end
+  defdelegate state_query(spec, state), to: Queries
+  defdelegate overview(state), to: Queries
+  defdelegate machine_query(query_fun, state), to: Queries
 
   # ---------------------------------------------------------------------------
   # Persistence
@@ -1214,24 +1217,10 @@ defmodule RaftEx.Domain.Server do
   # ---------------------------------------------------------------------------
 
   @spec fetch_term(non_neg_integer(), map()) :: {non_neg_integer() | nil, map()}
-  def fetch_term(idx, %{log: log0} = state) do
-    case Log.fetch_term(idx, log0) do
-      {nil, log} ->
-        result =
-          case Log.snapshot_index_term(log) do
-            {^idx, term} -> term
-            _ -> nil
-          end
+  defdelegate fetch_term(idx, state), to: Commit
 
-        {result, %{state | log: log}}
-
-      {term, log} ->
-        {term, %{state | log: log}}
-    end
-  end
-
-  def transform_for_partial_read(_idx, _term, {:"$usr", _, cmd, _}), do: cmd
-  def transform_for_partial_read(_idx, _term, cmd), do: cmd
+  defdelegate transform_for_partial_read(idx, term, cmd),
+    to: Commit
 
   # ---------------------------------------------------------------------------
   # Private — elections
@@ -1289,55 +1278,16 @@ defmodule RaftEx.Domain.Server do
   defp evaluate_quorum(%{cfg: _cfg, commit_index: ci0} = state0, effects0) do
     %{commit_index: ci} = state = increment_commit_index(state0)
     effects = if ci > ci0, do: [{:aux, :eval} | effects0], else: effects0
-    {state1, effects1} = apply_committed_entries(ci, state, effects)
+    {state1, effects1} = Apply.apply_committed_entries(ci, state, effects)
     maybe_emit_pending_release_cursor(state1, effects1)
   end
 
-  @doc """
-  Advance `commit_index` to `candidate` when the entry there belongs to the
-  current term. The index never moves backwards: a candidate at or below the
-  current index is a no-op. Returns `{advanced?, state}`.
-  """
   @spec advance_commit_index(map(), non_neg_integer()) :: {boolean(), map()}
-  def advance_commit_index(%{current_term: ct, commit_index: ci0} = state0, candidate)
-      when is_integer(candidate) and candidate > 0 do
-    if candidate <= ci0 do
-      {false, state0}
-    else
-      case fetch_term(candidate, state0) do
-        {^ct, state} ->
-          Metrics.inc(:quorum_reached)
-          Metrics.inc(:commit_advanced)
-          Metrics.set(:commit_index, candidate)
+  defdelegate advance_commit_index(state, candidate),
+    to: Commit
 
-          case state do
-            %{cfg: %{id: id}} ->
-              Counters.set_gauge(id, :commit_index, candidate)
-              Counters.set_gauge(id, :term, ct)
-
-            _ ->
-              :ok
-          end
-
-          {true, Map.put(state, :commit_index, candidate)}
-
-        {_, state} ->
-          # Prior-term entries can never commit by replica count alone.
-          {false, state}
-      end
-    end
-  end
-
-  def advance_commit_index(state, _candidate), do: {false, state}
-
-  defp increment_commit_index(%{cfg: %Config{id: id}, cluster: cluster, log: log} = state0) do
-    {lwi, _} = Log.last_written(log)
-    indexes = Cluster.voter_match_indexes(id, cluster, lwi)
-    potential_ci = Cluster.agreed_commit(indexes)
-
-    {_advanced?, state} = advance_commit_index(state0, potential_ci)
-    state
-  end
+  defp increment_commit_index(state0),
+    do: Commit.increment_commit_index(state0)
 
   @doc """
   Check automatic-compaction thresholds (entry count, WAL bytes, elapsed
@@ -1348,306 +1298,11 @@ defmodule RaftEx.Domain.Server do
   produces one snapshot (14.1).
   """
   @spec maybe_auto_compact(map(), integer()) :: {map(), list()}
-  def maybe_auto_compact(%{cfg: %Config{} = cfg} = state, now_ms) do
-    entry_thr = cfg.compaction_entry_threshold
-    wal_thr = cfg.compaction_wal_bytes
-    interval = cfg.compaction_interval_ms
-
-    since = Map.get(state, :entries_since_compact, 0)
-    last = Map.get(state, :last_auto_compact_ms, now_ms)
-
-    due =
-      (is_integer(entry_thr) and since >= entry_thr) or
-        (is_integer(wal_thr) and wal_bytes(state) >= wal_thr) or
-        (is_integer(interval) and now_ms - last >= interval)
-
-    cond do
-      not due ->
-        {state, []}
-
-      transfer_in_progress?(state) ->
-        {state, []}
-
-      true ->
-        state =
-          Map.merge(state, %{last_auto_compact_ms: now_ms, entries_since_compact: 0})
-
-        {state, [{:next_event, :info, {:ra_log_event, :major_compaction}}]}
-    end
-  end
-
-  # A snapshot transfer is in flight when this server is receiving one or
-  # any peer is being sent one.
-  defp transfer_in_progress?(%{snapshot_state: accept}) when not is_nil(accept), do: true
-
-  defp transfer_in_progress?(%{cluster: cluster}) when is_map(cluster) do
-    Enum.any?(cluster, fn
-      {_, %{status: {:sending_snapshot, _, _}}} -> true
-      _ -> false
-    end)
-  end
-
-  defp transfer_in_progress?(_), do: false
-
-  defp wal_bytes(%{log: %Log{data_dir: dir}}) when is_binary(dir) do
-    case File.ls(dir) do
-      {:ok, files} ->
-        files
-        |> Enum.filter(&String.starts_with?(&1, "wal"))
-        |> Enum.reduce(0, fn f, acc ->
-          case File.stat(Path.join(dir, f)) do
-            {:ok, %{size: s}} -> acc + s
-            _ -> acc
-          end
-        end)
-
-      _ ->
-        0
-    end
-  end
-
-  defp wal_bytes(_), do: 0
-
-  # ---------------------------------------------------------------------------
-  # Private — log application
-  # ---------------------------------------------------------------------------
+  defdelegate maybe_auto_compact(state, now_ms), to: Commit
 
   @doc false
-  def apply_committed(apply_to, state), do: apply_committed_entries(apply_to, state, [])
-
-  # Apply all log entries up to `apply_to` against the state machine.
-  defp apply_committed_entries(apply_to, state, effects) do
-    do_apply_entries(apply_to, &apply_entry/2, %{}, effects, state)
-  end
-
-  defp do_apply_entries(
-         apply_to,
-         apply_fun,
-         notifys0,
-         effects0,
-         %{
-           last_applied: last_applied,
-           leader_id: leader_id,
-           cfg:
-             %Config{
-               id: id,
-               machine_version: mac_ver,
-               effective_machine_version: eff_mac_ver,
-               effective_machine_module: mac_mod
-             } = _cfg,
-           machine_state: mac_state0,
-           log: log0
-         } = state0
-       )
-       when apply_to > last_applied and mac_ver >= eff_mac_ver do
-    from = last_applied + 1
-    {last_idx, _} = Log.last_index_term(log0)
-    to = min(last_idx, apply_to)
-
-    # Batch-level shared context (11.4): the machine version and the
-    # leader check are identical for every entry in the batch, so compute
-    # them once instead of re-deriving them per entry.
-    shared = %{mac_ver: eff_mac_ver, leader?: is_nil(leader_id) or leader_id == id}
-    fold_acc = {mac_mod, last_applied, state0, mac_state0, effects0, notifys0, nil, shared}
-
-    {{_, applied_to, state, mac_state, effects, notifys, last_ts, _}, log} =
-      Log.fold(from, to, apply_fun, fold_acc, log0)
-
-    commit_latency =
-      if last_ts, do: :erlang.system_time(:millisecond) - last_ts, else: 0
-
-    final_effects = Effects.make_notify_effects(notifys, Enum.reverse(effects))
-
-    # Publish per-batch apply progress (11.6): one gauge write per batch,
-    # not per entry.
-    case state do
-      %{cfg: %{id: id}} ->
-        Counters.set_gauge(id, :last_applied, applied_to)
-        Counters.set_gauge(id, :commit_latency, commit_latency)
-
-      _ ->
-        :ok
-    end
-
-    state =
-      Map.merge(state, %{
-        last_applied: applied_to,
-        log: log,
-        commit_latency: commit_latency,
-        machine_state: mac_state,
-        entries_since_compact:
-          Map.get(state, :entries_since_compact, 0) + max(applied_to - last_applied, 0)
-      })
-
-    # Automatic compaction check (14.1): entry, WAL-byte, and time
-    # thresholds; deferred while a transfer is in flight (14.2). Times use
-    # the monotonic clock, matching `last_auto_compact_ms`.
-    {state, auto_effects} =
-      maybe_auto_compact(state, System.monotonic_time(:millisecond))
-
-    {state, final_effects ++ auto_effects}
-  end
-
-  defp do_apply_entries(_apply_to, _, notifys, effects, state) when is_list(effects) do
-    {state, Effects.make_notify_effects(notifys, Enum.reverse(effects))}
-  end
-
-  # Guard: skip application when machine is being upgraded.
-  defp apply_entry(
-         _,
-         {mod, la, %{cfg: %Config{machine_version: mv, effective_machine_version: em}} = state,
-          mac_st, effects, notifys, last_ts, shared}
-       )
-       when mv < em,
-       do: {mod, la, state, mac_st, effects, notifys, last_ts, shared}
-
-  # User command.
-  defp apply_entry(
-         {idx, term, {:"$usr", cmd_meta, cmd, reply_mode}},
-         {module, _la, state, mac_st, effects0, notifys0, last_ts, shared}
-       ) do
-    mac_ver = shared.mac_ver
-    meta = build_command_meta(idx, term, mac_ver, reply_mode, cmd_meta)
-    ts = Map.get(cmd_meta, :ts, last_ts)
-    {next_mac_st, reply, mac_effs} = Machine.apply(module, meta, cmd, mac_st)
-
-    machine_effects = Effects.append_machine_effects(mac_effs, effects0)
-
-    # Only the leader owns the caller's reply alias. Followers applying the
-    # same committed entry must not send a second reply to the client.
-    # `leader?` is constant for the whole batch (computed once in
-    # `do_apply_entries/5`), not re-derived per entry.
-    {effects, notifys} =
-      if shared.leader? do
-        Effects.add_reply(cmd_meta, reply, reply_mode, machine_effects, notifys0)
-      else
-        {machine_effects, notifys0}
-      end
-
-    {module, idx, state, next_mac_st, effects, notifys, ts, shared}
-  end
-
-  # Cluster change.
-  defp apply_entry(
-         {idx, _term, {:"$ra_cluster_change", cmd_meta, new_cluster, reply_mode}},
-         {mod, _, state0, mac_st, effects0, notifys0, last_ts, shared}
-       ) do
-    {effects, notifys} = Effects.add_reply(cmd_meta, :ok, reply_mode, effects0, notifys0)
-
-    state =
-      case state0 do
-        %{cluster_index_term: {ci, ct}} when idx > ci and state0.current_term >= ct ->
-          Logger.debug("#{state0.cfg.log_id}: applying cluster change at #{idx}")
-
-          %{
-            state0
-            | cluster: new_cluster,
-              membership: get_membership(new_cluster, state0),
-              cluster_change_permitted: true,
-              cluster_index_term: {idx, state0.current_term}
-          }
-
-        _ ->
-          %{
-            state0
-            | cluster: new_cluster,
-              membership: get_membership(new_cluster, state0),
-              cluster_change_permitted: true
-          }
-      end
-
-    {mod, idx, state, mac_st, effects, notifys, last_ts, shared}
-  end
-
-  # Noop / machine-version upgrade entry.
-  defp apply_entry(
-         {idx, term, {:noop, cmd_meta, next_mac_ver}},
-         {cur_module, la,
-          %{
-            cfg:
-              %Config{
-                log_id: log_id,
-                machine_version: mac_ver,
-                machine: machine,
-                machine_versions: mac_versions,
-                effective_machine_version: old_mac_ver
-              } = cfg0,
-            current_term: ct
-          } = state0, mac_st, effects, notifys, last_ts, shared}
-       ) do
-    cluster_change_perm = ct == term or state0.cluster_change_permitted
-
-    cond do
-      next_mac_ver > old_mac_ver and mac_ver >= next_mac_ver ->
-        module = Machine.which_module(machine, next_mac_ver)
-
-        cfg = %{
-          cfg0
-          | effective_machine_version: next_mac_ver,
-            machine_versions: [{idx, next_mac_ver} | mac_versions],
-            effective_machine_module: module,
-            effective_handle_aux_fun: Machine.which_aux_fun(module)
-        }
-
-        state = %{state0 | cfg: cfg, cluster_change_permitted: cluster_change_perm}
-        meta = build_command_meta(idx, term, mac_ver, nil, cmd_meta)
-
-        apply_entry(
-          {idx, term, {:"$usr", meta, {:machine_version, old_mac_ver, next_mac_ver}, :none}},
-          {module, la, state, mac_st, effects, notifys, last_ts,
-           %{shared | mac_ver: next_mac_ver}}
-        )
-
-      next_mac_ver > old_mac_ver ->
-        Logger.debug("#{log_id}: unknown machine version #{next_mac_ver}")
-        cfg = %{cfg0 | effective_machine_version: next_mac_ver}
-        {cur_module, la, %{state0 | cfg: cfg}, mac_st, effects, notifys, last_ts, shared}
-
-      true ->
-        state = %{state0 | cluster_change_permitted: cluster_change_perm}
-        {cur_module, idx, state, mac_st, effects, notifys, last_ts, shared}
-    end
-  end
-
-  # Cluster delete.
-  defp apply_entry(
-         {idx, _, {:"$ra_cluster", cmd_meta, :delete, reply_type}},
-         {module, _, state0, mac_st, effects0, notifys0, _last_ts, _shared}
-       ) do
-    {effects1, notifys} = Effects.add_reply(cmd_meta, :ok, reply_type, effects0, notifys0)
-    eol_effects = Machine.state_enter(module, :eol, mac_st)
-    not_effects = Effects.make_notify_effects(notifys, [])
-    state = %{state0 | last_applied: idx, machine_state: mac_st}
-    throw({:delete_and_terminate, state, eol_effects ++ not_effects ++ effects1})
-  end
-
-  # Unknown entry — just advance last_applied index.
-  defp apply_entry({idx, _, _}, acc), do: put_elem(acc, 1, idx)
-
-  # ---------------------------------------------------------------------------
-  # Private — command meta construction
-  # ---------------------------------------------------------------------------
-
-  # Fast path for the common cast shape: skip the per-entry reduce when
-  # there is nothing to merge (11.4).
-  defp build_command_meta(idx, term, mac_ver, reply_mode, cmd_meta) when cmd_meta == %{} do
-    %{index: idx, machine_version: mac_ver, term: term, reply_mode: reply_mode}
-  end
-
-  defp build_command_meta(idx, term, mac_ver, reply_mode, cmd_meta) do
-    build_command_meta(idx, term, mac_ver, Map.put(cmd_meta, :reply_mode, reply_mode))
-  end
-
-  defp build_command_meta(idx, term, mac_ver, cmd_meta) do
-    Enum.reduce(cmd_meta, %{index: idx, machine_version: mac_ver, term: term}, fn
-      {:ts, v}, acc -> Map.put(acc, :system_time, v)
-      {k, v}, acc -> Map.put(acc, k, v)
-    end)
-  end
-
-  # ---------------------------------------------------------------------------
-  # Private — log append (leader-side)
-  # ---------------------------------------------------------------------------
+  def apply_committed(apply_to, state),
+    do: Apply.apply_committed(apply_to, state)
 
   defp append_log_as_leader(cmd, %{cluster: cluster, cfg: cfg} = state, effects) do
     append_log_as_leader(cmd, cluster, cfg, state, effects)
@@ -1792,7 +1447,9 @@ defmodule RaftEx.Domain.Server do
           {:not_appended, reason, state, effects}
       end
     rescue
-      _ -> {:not_appended, :wal_down, state, effects}
+      exception -> {:not_appended, {:wal_append, exception}, state, effects}
+    catch
+      kind, reason -> {:not_appended, {:wal_append, {kind, reason}}, state, effects}
     end
   end
 
@@ -1833,13 +1490,25 @@ defmodule RaftEx.Domain.Server do
           {state0, effects, {:error, reason}}
       end
     rescue
-      _ ->
+      exception ->
+        reason = {:wal_append, exception}
+
         effects =
           Enum.reduce(cmds, [], fn cmd, acc ->
-            Effects.append_error_reply(cmd, :wal_down, acc)
+            Effects.append_error_reply(cmd, reason, acc)
           end)
 
-        {state0, effects, {:error, :wal_down}}
+        {state0, effects, {:error, reason}}
+    catch
+      kind, reason ->
+        staged = {:wal_append, {kind, reason}}
+
+        effects =
+          Enum.reduce(cmds, [], fn cmd, acc ->
+            Effects.append_error_reply(cmd, staged, acc)
+          end)
+
+        {state0, effects, {:error, staged}}
     end
   end
 
@@ -1874,7 +1543,14 @@ defmodule RaftEx.Domain.Server do
     rescue
       e ->
         Logger.error("RaftEx.Domain.Server: append_cluster_change failed: #{inspect(e)}")
-        {:not_appended, :wal_down, state, effects}
+        {:not_appended, {:wal_append, e}, state, effects}
+    catch
+      kind, reason ->
+        Logger.error(
+          "RaftEx.Domain.Server: append_cluster_change failed: #{inspect({kind, reason})}"
+        )
+
+        {:not_appended, {:wal_append, {kind, reason}}, state, effects}
     end
   end
 
@@ -2486,8 +2162,8 @@ defmodule RaftEx.Domain.Server do
           case Log.snapshot_cluster(log) do
             snap_cluster when is_map(snap_cluster) and map_size(snap_cluster) > 0 ->
               restored =
-                Enum.reduce(snap_cluster, %{}, fn {member_id, %{voter_status: vs}}, acc ->
-                  Map.put(acc, member_id, Cluster.new_peer() |> Map.put(:voter_status, vs))
+                Map.new(snap_cluster, fn {member_id, %{voter_status: vs}} ->
+                  {member_id, Cluster.new_peer() |> Map.put(:voter_status, vs)}
                 end)
 
               if Map.has_key?(restored, id) do

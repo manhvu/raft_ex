@@ -5,6 +5,99 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0]
+
+### Added
+- Test coverage hardening (`test-coverage` capability): partition/quorum
+  matrices (odd and even cluster sizes, minority-write rejection,
+  heal convergence), crash/restart matrices (leader kill during
+  batching, follower kill during catch-up, repeated cycles, leader
+  kill after compaction), membership-race scenarios (add during
+  election, lagging-member removal, leader loss mid-change,
+  promotion gated on catch-up), message-fault scenarios (dropped,
+  delayed/gated, duplicated, reordered, and stale-term RPCs at the
+  domain boundary), storage corruption/failure matrices (WAL
+  corruption offsets, snapshot corruption, `/dev/full` and read-only
+  rewrite failures, hard-kill during appends), edge/boundary tables
+  (cluster sizes 1/2/4/6, term/index boundaries, invalid
+  timeouts/configs, empty and oversized commands), and a seeded,
+  bounded-wait fault harness (`FaultInjection` gained `rng/1`,
+  `wait_until/3`, `assert_eventually/3`; `RpcInterceptor` gained
+  drop/delay/duplicate-n/permute/gate builders; `WalFault` gained
+  targeted range/percent corruption). Suite: 1,588 tests passing;
+  `lib/` line coverage 89.2% -> 94.9% (see `docs/quality-baseline.md`
+  for the recorded baseline, final numbers, and remaining-line
+  justifications).
+
+### Fixed
+- `WaitUntil` negative timeouts/attempts and non-positive poll
+  intervals now return staged `{:cluster_wait, ...}` errors instead
+  of raising `FunctionClauseError`.
+- `Transport.call/3` remote failures no longer return
+  `{:ok, {:badrpc, _}}`; `:rpc.call/5` `{:badrpc, reason}` values are
+  unwrapped to `{:error, reason}` (timeout/noconnection normalized).
+  Transport send documentation corrected to describe the actual
+  auto-connect-on-send (reconnection-on-RPC) semantics.
+- `Distribution.start/1` (and `ClusterSetup.start_distribution/1`,
+  now delegating to it) actually starts a hidden node via
+  `Node.start(name, hidden: true)`; previously `Node.start(:hidden)`
+  passed `:hidden` as a node name and could never start distribution
+  on a stopped node.
+- `Cluster.Waiting.try_add_member/3` unwraps the facade's staged
+  `{:membership, reason}` errors before classification, so
+  already-member joins succeed and transient reasons retry instead
+  of failing permanently.
+- `LogWal` file-open failures no longer crash the WAL process with
+  `MatchError`; append/replace_from/append_async callers receive
+  structured errors.
+- `SharedWal.migrate/1` on a missing directory is a no-op `:ok`
+  instead of raising `File.Error`.
+- Mix task `raft_ex.cluster` reports application start failures as a
+  `Mix.Error` instead of crashing with `MatchError`, and its status
+  output tolerates server entries without optional fields.
+- Committed cluster-delete on follower/pre-vote/candidate/
+  receive_snapshot states now stops the server cleanly (with data
+  cleanup) instead of crashing it with an uncaught
+  `{:delete_and_terminate, _, _}` throw escaping effect handling.
+- `Cluster.find_leader/1` no longer raises `KeyError` when falling
+  back to the local system overview (it filtered on `:cluster`
+  instead of the overview's `:cluster_name` key).
+- `Directory.overview/1` no longer raises when its ETS tables do not
+  exist yet (application starting/stopping); missing tables read as
+  empty.
+
+### Changed
+- **BREAKING (error contract)**: functional failures now return
+  `{:error, {stage, cause}}` with a documented stage registry
+  (`RaftEx.Error.stages/0`, `docs/error-inventory.md`) instead of
+  ad-hoc bare-atom reasons. Affected surfaces: `RaftEx.start/1` and
+  `start_in/1` (`:startup`), `process_command/3` and membership
+  commands (`:command_append` / `:membership`), queries and cluster
+  info (`:rpc`), `ping/2` (`:transport_call`), `start_cluster/4`
+  (`{:startup, :cluster_not_formed}`, `{:startup, {:uid_collision, _, _}}`),
+  `Log.write/2` (`{:wal_append, cause}`), `Log.truncate/2` (now returns
+  `{:ok, state}` and `{:error, {:wal_truncate, cause}}` instead of a
+  bare state), `Log.replace_from/2`, `LogMeta.store_sync/4` /
+  `delete_sync/2` (`:meta_store`), and snapshot reads
+  (`{:snapshot_read, cause}`). Failures previously swallowed as `:ok`
+  (WAL truncation, segment reads, meta stores) are now logged and
+  counted per stage (`RaftEx.Error.error_count/1`). Callers
+  pattern-matching old bare reasons (for example `:wal_down`,
+  `:noproc`, `:timeout`) must match the staged tuple instead; the
+  old→new mapping table is in `docs/error-inventory.md`. WAL and
+  snapshot on-disk formats and the RPC wire types are unchanged.
+- **Refactor**: module splits across all layers with facades preserved
+  — `Domain.Server.{Accessors,Queries,Commit,Apply}`,
+  `Domain.Server.RpcHandler.{AppendEntries,Snapshot,Heartbeat,TermAdoption}`,
+  `App.ServerRuntime.{Effects,Batching,SnapshotSend,SenderResolution}`,
+  `App.Cluster.Waiting`, `App.WaitUntil` (deadline-based waits replacing
+  fixed-sleep polling in cluster formation), `Persistence.Log.{Reads,Snapshots,Config}`,
+  `Persistence.LogWal.Codec`, and
+  `Persistence.LogSegmentWriter.Serialization`. Internal module APIs
+  moved during the splits; public facade function names are unchanged.
+- Dialyzer warnings 150 → 121 and Credo strict findings below the
+  recorded baseline on all axes (see `docs/quality-baseline.md`).
+
 ## [0.7.0] - 2026-11-27
 
 ### Added

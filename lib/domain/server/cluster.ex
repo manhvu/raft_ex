@@ -21,7 +21,7 @@ defmodule RaftEx.Domain.Server.Cluster do
   @spec new(server_id(), [server_id()] | map()) :: cluster()
   def new(self, peers) when is_list(peers) do
     peers
-    |> Enum.reduce(%{}, fn n, acc -> Map.put(acc, n, new_peer()) end)
+    |> Map.new(fn n -> {n, new_peer()} end)
     |> ensure_self(self)
   end
 

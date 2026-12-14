@@ -60,7 +60,7 @@ defmodule RaftEx.ServerUidTest do
         }
       end)
 
-    assert {:error, {:uid_collision, "DUPLICATEUID12", _}} =
+    assert {:error, {:startup, {:uid_collision, "DUPLICATEUID12", _}}} =
              RaftEx.start_cluster(:default, configs, 1_000)
   end
 end
